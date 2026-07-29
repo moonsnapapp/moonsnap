@@ -44,6 +44,7 @@ use tauri::{AppHandle, Manager};
 
 static SAVED_CAPTURE_LOOKUPS: LazyLock<Mutex<HashMap<String, SavedCaptureLookup>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+static PROJECT_FILE_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -73,6 +74,13 @@ pub(crate) fn get_saved_capture_lookup_for_path(path: &str) -> Option<SavedCaptu
         .lock()
         .ok()
         .and_then(|lookups| lookups.get(path).cloned())
+}
+
+/// Guards read-modify-write cycles for image projects and metadata sidecars.
+pub(crate) fn lock_project_file_updates() -> std::sync::MutexGuard<'static, ()> {
+    PROJECT_FILE_UPDATE_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ============================================================================

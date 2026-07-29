@@ -1,5 +1,6 @@
 //! Maintenance and repair operations: stats, ffmpeg, startup cleanup, video migration, repair.
 
+use moonsnap_domain::persistence::{atomic_write, atomic_write_json};
 use moonsnap_error::error::MoonSnapResult;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -292,8 +293,8 @@ fn migrate_legacy_video(
         has_system_audio,
     );
     let project_file = folder_path.join("project.json");
-    fs::write(&project_file, project)
-        .map_err(|e| format!("Failed to write project.json: {}", e))?;
+    atomic_write(&project_file, project.as_bytes())
+        .map_err(|error| format!("Failed to write project.json: {error}"))?;
 
     // Rename thumbnail if it exists (from stem_thumb.png to new folder ID)
     let old_thumb = thumbnails_dir.join(format!("{}_thumb.png", stem));
@@ -504,10 +505,8 @@ pub async fn repair_project(
                     }
                 }
 
-                if let Ok(updated) = serde_json::to_string_pretty(&parsed) {
-                    if let Err(e) = std::fs::write(&project_json_path, updated) {
-                        log::warn!("[REPAIR] Failed to write updated project.json: {}", e);
-                    }
+                if let Err(error) = atomic_write_json(&project_json_path, &parsed) {
+                    log::warn!("[REPAIR] Failed to write updated project.json: {}", error);
                 }
             }
         }

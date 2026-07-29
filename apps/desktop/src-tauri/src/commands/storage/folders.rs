@@ -5,6 +5,7 @@
 //! sidecar. Moving an item between folders never touches media files on disk.
 
 use chrono::Utc;
+use moonsnap_domain::persistence::atomic_write_json;
 use moonsnap_domain::storage::{CaptureProject, Folder};
 use moonsnap_error::error::MoonSnapResult;
 use std::fs;
@@ -13,7 +14,7 @@ use std::sync::Mutex;
 use tauri::{command, AppHandle};
 
 use super::update::update_sidecar_metadata;
-use super::{generate_id, get_app_data_dir};
+use super::{generate_id, get_app_data_dir, lock_project_file_updates};
 
 /// Guards read-modify-write cycles on folders.json.
 static FOLDERS_FILE_LOCK: Mutex<()> = Mutex::new(());
@@ -36,12 +37,8 @@ fn read_folders(path: &Path) -> Vec<Folder> {
 }
 
 fn write_folders(path: &Path, folders: &[Folder]) -> MoonSnapResult<()> {
-    let json = serde_json::to_string_pretty(folders)
-        .map_err(|e| format!("Failed to serialize folders: {}", e))?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("Failed to create app data dir: {}", e))?;
-    }
-    fs::write(path, json).map_err(|e| format!("Failed to write folders: {}", e))?;
+    atomic_write_json(path, folders)
+        .map_err(|error| format!("Failed to write folders: {error}"))?;
     Ok(())
 }
 
@@ -61,6 +58,7 @@ fn clear_folder_assignments(base_dir: &Path, folder_id: &str) {
     let Ok(entries) = fs::read_dir(&projects_dir) else {
         return;
     };
+    let _guard = lock_project_file_updates();
 
     for entry in entries.flatten() {
         let project_file = entry.path().join("project.json");
@@ -75,14 +73,12 @@ fn clear_folder_assignments(base_dir: &Path, folder_id: &str) {
         }
 
         project.folder_id = None;
-        if let Ok(json) = serde_json::to_string_pretty(&project) {
-            if let Err(e) = fs::write(&project_file, json) {
-                log::warn!(
-                    "[FOLDERS] Failed to clear folder assignment on {:?}: {}",
-                    project_file,
-                    e
-                );
-            }
+        if let Err(error) = atomic_write_json(&project_file, &project) {
+            log::warn!(
+                "[FOLDERS] Failed to clear folder assignment on {:?}: {}",
+                project_file,
+                error
+            );
         }
     }
 }

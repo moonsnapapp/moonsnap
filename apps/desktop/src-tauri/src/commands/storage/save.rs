@@ -3,6 +3,7 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::Utc;
 use image::{DynamicImage, GenericImageView};
+use moonsnap_domain::persistence::atomic_write_json;
 use moonsnap_error::error::MoonSnapResult;
 use std::fs;
 use std::path::PathBuf;
@@ -70,10 +71,8 @@ pub async fn save_capture(
     fs::create_dir_all(&project_dir).map_err(|e| format!("Failed to create project dir: {}", e))?;
 
     let project_file = project_dir.join("project.json");
-    let project_json = serde_json::to_string_pretty(&project)
-        .map_err(|e| format!("Failed to serialize project: {}", e))?;
-    fs::write(&project_file, project_json)
-        .map_err(|e| format!("Failed to write project file: {}", e))?;
+    atomic_write_json(&project_file, &project)
+        .map_err(|error| format!("Failed to write project file: {error}"))?;
 
     Ok(SaveCaptureResponse {
         id,
@@ -158,10 +157,8 @@ pub async fn save_capture_from_file(
     fs::create_dir_all(&project_dir).map_err(|e| format!("Failed to create project dir: {}", e))?;
 
     let project_file = project_dir.join("project.json");
-    let project_json = serde_json::to_string_pretty(&project)
-        .map_err(|e| format!("Failed to serialize project: {}", e))?;
-    fs::write(&project_file, project_json)
-        .map_err(|e| format!("Failed to write project file: {}", e))?;
+    atomic_write_json(&project_file, &project)
+        .map_err(|error| format!("Failed to write project file: {error}"))?;
 
     let image_path = original_path.to_string_lossy().into_owned();
     remember_saved_capture_lookup(&file_path, &id, &image_path);
@@ -252,10 +249,8 @@ pub async fn import_image_from_path(
     fs::create_dir_all(&project_dir).map_err(|e| format!("Failed to create project dir: {}", e))?;
 
     let project_file = project_dir.join("project.json");
-    let project_json = serde_json::to_string_pretty(&project)
-        .map_err(|e| format!("Failed to serialize project: {}", e))?;
-    fs::write(&project_file, project_json)
-        .map_err(|e| format!("Failed to write project file: {}", e))?;
+    atomic_write_json(&project_file, &project)
+        .map_err(|error| format!("Failed to write project file: {error}"))?;
 
     Ok(SaveCaptureResponse {
         id,

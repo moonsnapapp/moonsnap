@@ -1,4 +1,5 @@
 pub mod captions;
+pub mod persistence;
 pub mod video_project;
 
 mod vp_annotations;

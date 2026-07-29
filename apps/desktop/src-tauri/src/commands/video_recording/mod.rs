@@ -112,6 +112,7 @@ static PREPARED_WEBCAM_PIPE: OnceLock<StdMutex<Option<webcam::WebcamEncoderPipe>
 /// Pre-generated output path for the next recording.
 static PREPARED_OUTPUT_PATH: OnceLock<StdMutex<Option<std::path::PathBuf>>> = OnceLock::new();
 static LAST_CAPTURE_BLOCKED_NOTICE: OnceLock<StdMutex<Option<Instant>>> = OnceLock::new();
+static VIDEO_PROJECT_SAVE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 const CAPTURE_BLOCKED_NOTICE_DEBOUNCE: Duration = Duration::from_millis(1200);
 const CAPTURE_BLOCKED_EVENT: &str = "capture-blocked-while-recording";
@@ -1239,6 +1240,7 @@ pub async fn load_video_project(video_path: String) -> MoonSnapResult<VideoProje
 ///   Saves alongside the video with `.moonsnap` extension.
 #[command]
 pub async fn save_video_project(project: VideoProject) -> MoonSnapResult<()> {
+    let _guard = VIDEO_PROJECT_SAVE_LOCK.lock().await;
     tokio::task::spawn_blocking(move || save_video_project_blocking(project))
         .await
         .map_err(|e| format!("Save project task panicked: {}", e))?

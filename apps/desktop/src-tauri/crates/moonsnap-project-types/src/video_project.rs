@@ -1121,12 +1121,8 @@ impl VideoProject {
 
     /// Save project to JSON file.
     pub fn save(&self, path: &std::path::Path) -> Result<(), String> {
-        let json = serde_json::to_string_pretty(self)
-            .map_err(|e| format!("Failed to serialize project: {}", e))?;
-
-        std::fs::write(path, json).map_err(|e| format!("Failed to write project file: {}", e))?;
-
-        Ok(())
+        crate::persistence::atomic_write_json(path, self)
+            .map_err(|error| format!("Failed to write project file: {error}"))
     }
 
     /// Load project from JSON file.
