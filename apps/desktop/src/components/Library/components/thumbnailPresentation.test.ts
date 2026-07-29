@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CaptureListItem } from '../../../types';
-import { getCaptureCardThumbnailFit } from './thumbnailPresentation';
+import { getCaptureThumbnailFit } from './thumbnailPresentation';
 
 function createCapture(overrides: Partial<CaptureListItem> = {}): CaptureListItem {
   return {
@@ -20,21 +20,29 @@ function createCapture(overrides: Partial<CaptureListItem> = {}): CaptureListIte
   };
 }
 
-describe('getCaptureCardThumbnailFit', () => {
-  it('preserves small still-image thumbnails instead of upscaling them', () => {
+describe('getCaptureThumbnailFit', () => {
+  it('preserves a short still-image thumbnail instead of upscaling it', () => {
     const capture = createCapture({
       dimensions: { width: 803, height: 101 },
     });
 
-    expect(getCaptureCardThumbnailFit(capture)).toBe('preserve');
+    expect(getCaptureThumbnailFit(capture)).toBe('preserve');
   });
 
-  it('keeps normal screenshots full-bleed', () => {
+  it('fits a normal screenshot without cropping it into the square card', () => {
     const capture = createCapture({
       dimensions: { width: 1093, height: 762 },
     });
 
-    expect(getCaptureCardThumbnailFit(capture)).toBe('cover');
+    expect(getCaptureThumbnailFit(capture)).toBe('preserve');
+  });
+
+  it('preserves still images when stored dimensions are unavailable', () => {
+    const capture = createCapture({
+      dimensions: { width: 0, height: 0 },
+    });
+
+    expect(getCaptureThumbnailFit(capture)).toBe('preserve');
   });
 
   it('keeps videos on cover mode', () => {
@@ -43,6 +51,6 @@ describe('getCaptureCardThumbnailFit', () => {
       dimensions: { width: 320, height: 120 },
     });
 
-    expect(getCaptureCardThumbnailFit(capture)).toBe('cover');
+    expect(getCaptureThumbnailFit(capture)).toBe('cover');
   });
 });

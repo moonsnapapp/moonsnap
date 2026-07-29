@@ -10,6 +10,7 @@ import { ContextMenu, ContextMenuTrigger } from '@/components/ui/context-menu';
 import { CaptureContextMenu } from './CaptureContextMenu';
 import { TagChip } from './TagChip';
 import { TagPopover } from './TagPopover';
+import { getCaptureThumbnailFit } from './thumbnailPresentation';
 import { useInViewAnimation, getCachedThumbnailUrl } from '../hooks';
 import type { CaptureCardProps } from './types';
 import { capturePropsAreEqual } from './types';
@@ -19,6 +20,7 @@ const isVideoOrGif = (captureType: string) => captureType === 'video' || capture
 const MAX_VISIBLE_ROW_TAGS = 4;
 
 type CaptureRowCapture = CaptureCardProps['capture'];
+type ThumbnailFit = ReturnType<typeof getCaptureThumbnailFit>;
 
 interface CaptureRowThumbnailProps {
   capture: CaptureRowCapture;
@@ -26,6 +28,7 @@ interface CaptureRowThumbnailProps {
   isMedia: boolean;
   isPlaceholder: boolean;
   hasThumbnail: boolean;
+  thumbnailFit: ThumbnailFit;
   thumbnailSrc: string;
   thumbLoaded: boolean;
   thumbError: boolean;
@@ -64,12 +67,14 @@ function CaptureRowMediaFallback({ captureType }: { captureType: string }) {
 }
 
 function CaptureRowImageThumbnail({
+  thumbnailFit,
   thumbnailSrc,
   thumbLoaded,
   imgKey,
   onThumbLoaded,
   onThumbError,
 }: {
+  thumbnailFit: ThumbnailFit;
   thumbnailSrc: string;
   thumbLoaded: boolean;
   imgKey: number;
@@ -87,7 +92,9 @@ function CaptureRowImageThumbnail({
         alt="Capture"
         onLoad={onThumbLoaded}
         onError={onThumbError}
-        className={`transition-opacity duration-200 ${thumbLoaded ? 'opacity-100' : 'opacity-0'}`}
+        className={`row-thumbnail-image row-thumbnail-image--${thumbnailFit} transition-opacity duration-200 ${
+          thumbLoaded ? 'opacity-100' : 'opacity-0'
+        }`}
       />
     </>
   );
@@ -119,6 +126,7 @@ type CaptureRowThumbnailVariant = ReturnType<typeof getCaptureRowThumbnailVarian
 function renderCaptureRowThumbnailVariant({
   thumbnailVariant,
   capture,
+  thumbnailFit,
   thumbnailSrc,
   thumbLoaded,
   imgKey,
@@ -127,6 +135,7 @@ function renderCaptureRowThumbnailVariant({
 }: {
   thumbnailVariant: CaptureRowThumbnailVariant;
   capture: CaptureRowCapture;
+  thumbnailFit: ThumbnailFit;
   thumbnailSrc: string;
   thumbLoaded: boolean;
   imgKey: number;
@@ -140,6 +149,7 @@ function renderCaptureRowThumbnailVariant({
     error: () => <CaptureRowStatusThumbnail variant="error" />,
     image: () => (
       <CaptureRowImageThumbnail
+        thumbnailFit={thumbnailFit}
         thumbnailSrc={thumbnailSrc}
         thumbLoaded={thumbLoaded}
         imgKey={imgKey}
@@ -158,6 +168,7 @@ function CaptureRowThumbnailContent({
   isMedia,
   isPlaceholder,
   hasThumbnail,
+  thumbnailFit,
   thumbnailSrc,
   thumbLoaded,
   thumbError,
@@ -176,6 +187,7 @@ function CaptureRowThumbnailContent({
   return renderCaptureRowThumbnailVariant({
     thumbnailVariant,
     capture,
+    thumbnailFit,
     thumbnailSrc,
     thumbLoaded,
     imgKey,
@@ -189,6 +201,7 @@ function CaptureRowThumbnail({
   isMedia,
   isPlaceholder,
   hasThumbnail,
+  thumbnailFit,
   thumbnailSrc,
   thumbLoaded,
   thumbError,
@@ -198,13 +211,18 @@ function CaptureRowThumbnail({
   onThumbError,
 }: CaptureRowThumbnailProps) {
   return (
-    <div className={`row-thumbnail relative ${isMissing ? 'opacity-60' : ''}`}>
+    <div
+      className={`row-thumbnail relative ${isMissing ? 'opacity-60' : ''} ${
+        thumbnailFit === 'preserve' ? 'row-thumbnail--preserve' : ''
+      }`}
+    >
       <CaptureRowThumbnailContent
         capture={capture}
         isMissing={isMissing}
         isMedia={isMedia}
         isPlaceholder={isPlaceholder}
         hasThumbnail={hasThumbnail}
+        thumbnailFit={thumbnailFit}
         thumbnailSrc={thumbnailSrc}
         thumbLoaded={thumbLoaded}
         thumbError={thumbError}
@@ -546,6 +564,7 @@ export const CaptureRow: React.FC<CaptureCardProps> = memo(
     const { ref, isVisible } = useInViewAnimation();
     const { isPlaceholder, isMissing, isMedia, isQuickVideo, hasThumbnail } =
       getCaptureRowState(capture);
+    const thumbnailFit = getCaptureThumbnailFit(capture);
     const {
       thumbnailSrc,
       thumbLoaded,
@@ -579,6 +598,7 @@ export const CaptureRow: React.FC<CaptureCardProps> = memo(
               isMedia={isMedia}
               isPlaceholder={isPlaceholder}
               hasThumbnail={hasThumbnail}
+              thumbnailFit={thumbnailFit}
               thumbnailSrc={thumbnailSrc}
               thumbLoaded={thumbLoaded}
               thumbError={thumbError}

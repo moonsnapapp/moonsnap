@@ -5,7 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { CaptureContextMenu } from './CaptureContextMenu';
 import { TagChip } from './TagChip';
 import { TagPopover } from './TagPopover';
-import { getCaptureCardThumbnailFit } from './thumbnailPresentation';
+import { getCaptureThumbnailFit } from './thumbnailPresentation';
 import { useInViewAnimation, getCachedThumbnailUrl } from '../hooks';
 import type { CaptureCardProps } from './types';
 import { capturePropsAreEqual } from './types';
@@ -14,7 +14,7 @@ import { capturePropsAreEqual } from './types';
 const isVideoOrGif = (captureType: string) => captureType === 'video' || captureType === 'gif';
 
 type CaptureCardCapture = CaptureCardProps['capture'];
-type ThumbnailFit = ReturnType<typeof getCaptureCardThumbnailFit>;
+type ThumbnailFit = ReturnType<typeof getCaptureThumbnailFit>;
 
 interface CaptureThumbnailProps {
   capture: CaptureCardCapture;
@@ -434,7 +434,7 @@ export const CaptureCard: React.FC<CaptureCardProps> = memo(
     const isMedia = isVideoOrGif(capture.capture_type);
     const isQuickVideo = capture.capture_type === 'video' && Boolean(capture.quick_capture);
     const hasThumbnail = capture.thumbnail_path && capture.thumbnail_path.length > 0;
-    const thumbnailFit = getCaptureCardThumbnailFit(capture);
+    const thumbnailFit = getCaptureThumbnailFit(capture);
     const captureTypeLabel = capture.capture_type.toUpperCase();
     const dimensionsLabel = isPlaceholder
       ? '-- x --'
