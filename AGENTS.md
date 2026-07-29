@@ -215,7 +215,7 @@ To maintain visual parity:
 | State not persisting | Correct store + devtools enabled |
 | Export wrong resolution | Check `project.export.composition` not just `preset` |
 | Caption colors wrong | Ensure sRGB→linear conversion for GPU textures |
-| Port 1420 in use | Kill existing dev server or use `npx kill-port 1420` |
+| Port 1520 in use | Kill existing dev server or use `npx kill-port 1520` |
 
 ## Video Recording Gotchas
 
