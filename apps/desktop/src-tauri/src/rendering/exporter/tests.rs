@@ -1,5 +1,7 @@
 //! Tests for the exporter module.
 
+use std::sync::Arc;
+
 use moonsnap_domain::captions::{CaptionSegment, CaptionSettings};
 use moonsnap_domain::video_project::{
     AnnotationConfig, AudioTrackSettings, CornerStyle, CursorConfig, ExportConfig, MaskConfig,
@@ -7,6 +9,7 @@ use moonsnap_domain::video_project::{
     WebcamBorder, WebcamConfig, WebcamOverlayPosition, WebcamOverlayShape, ZoomConfig,
 };
 use moonsnap_export::frame_path_plan::can_use_nv12_fast_path;
+use moonsnap_render::cursor_overlay_layer::{CursorOverlayMotionBlur, CursorOverlayPrimitive};
 use moonsnap_render::types::{
     BackgroundStyle, BackgroundType, DecodedFrame, PixelFormat, RenderOptions, ZoomState,
 };
@@ -599,6 +602,69 @@ fn find_webcam_bounds(
     } else {
         None
     }
+}
+
+#[test]
+fn test_gpu_cursor_motion_blur_renders_base_and_trail() {
+    let renderer = match pollster::block_on(crate::rendering::renderer::Renderer::new()) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("[SKIP] GPU not available: {error}");
+            return;
+        },
+    };
+    let mut compositor = crate::rendering::compositor::Compositor::new(&renderer);
+    let out_w = 128;
+    let out_h = 128;
+    let screen_frame = make_solid_frame(out_w, out_h, 0, 0, 0);
+    let render_options = RenderOptions {
+        output_width: out_w,
+        output_height: out_h,
+        use_manual_composition: false,
+        zoom: ZoomState::identity(),
+        zoom_motion_blur: Default::default(),
+        webcam: None,
+        cursor: None,
+        background: Default::default(),
+    };
+    let cursor_image = Arc::<[u8]>::from(vec![255; 8 * 8 * 4]);
+    let overlay = CursorOverlayPrimitive {
+        quad_rect: [-0.1, -0.1, 0.1, 0.1],
+        opacity: 1.0,
+        render_as_circle: false,
+        image: Some(cursor_image),
+        image_width: 8,
+        image_height: 8,
+        motion_blur: Some(CursorOverlayMotionBlur {
+            trail_offset_ndc: [-0.5, 0.0],
+            amount: 0.15,
+            velocity_factor: 1.0,
+            weight_normalization: 1.0,
+        }),
+    };
+
+    let pixels = pollster::block_on(async {
+        let output_texture = compositor
+            .composite(&renderer, &screen_frame, &render_options, 0.0)
+            .await;
+        compositor.render_cursor_overlay(&output_texture, &overlay);
+        renderer.read_texture(&output_texture, out_w, out_h).await
+    });
+
+    let is_lit = |x: u32, y: u32| {
+        let offset = ((y * out_w + x) * 4) as usize;
+        pixels[offset..offset + 3]
+            .iter()
+            .any(|channel| *channel > 8)
+    };
+    assert!(
+        (55..73).any(|x| (58..70).any(|y| is_lit(x, y))),
+        "base cursor must remain visible"
+    );
+    assert!(
+        (30..55).any(|x| (58..70).any(|y| is_lit(x, y))),
+        "motion-blur trail must render behind the cursor"
+    );
 }
 
 /// GPU pixel test: Render a frame with webcam overlay and verify position.

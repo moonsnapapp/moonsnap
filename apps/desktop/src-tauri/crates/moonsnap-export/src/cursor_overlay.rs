@@ -2,10 +2,10 @@
 
 use moonsnap_project_types::video_project::CursorType;
 use moonsnap_render::cursor_composite::{
-    composite_cursor, composite_cursor_with_motion_blur, CursorCompositeInput,
-    CursorCompositeState, DecodedCursorImage, VideoContentBounds,
+    composite_cursor, composite_cursor_with_motion_blur, plan_cursor_motion_blur,
+    CursorCompositeInput, CursorCompositeState, DecodedCursorImage, VideoContentBounds,
 };
-use moonsnap_render::cursor_overlay_layer::CursorOverlayPrimitive;
+use moonsnap_render::cursor_overlay_layer::{CursorOverlayMotionBlur, CursorOverlayPrimitive};
 use moonsnap_render::cursor_plan::{
     plan_cursor_geometry, plan_cursor_raster_source, should_composite_cursor, CursorCropPlan,
     CursorGeometryPlanRequest, CursorRasterSource,
@@ -115,6 +115,7 @@ fn build_cursor_image_overlay(
         image: Some(Arc::<[u8]>::from(cursor_image.data)),
         image_width: cursor_image.width,
         image_height: cursor_image.height,
+        motion_blur: None,
     })
 }
 
@@ -150,6 +151,31 @@ fn build_cursor_circle_overlay(
         image: None,
         image_width: 0,
         image_height: 0,
+        motion_blur: None,
+    })
+}
+
+fn build_gpu_motion_blur(
+    context: &CursorOverlayContext,
+    cursor: CursorCompositeState,
+) -> Option<CursorOverlayMotionBlur> {
+    let plan = plan_cursor_motion_blur(
+        context.composition_w,
+        context.composition_h,
+        &cursor,
+        context.cursor_motion_blur,
+    )?;
+    let composition_w = context.composition_w.max(1) as f32;
+    let composition_h = context.composition_h.max(1) as f32;
+
+    Some(CursorOverlayMotionBlur {
+        trail_offset_ndc: [
+            plan.trail_offset_x * context.video_bounds.width * 2.0 / composition_w,
+            -plan.trail_offset_y * context.video_bounds.height * 2.0 / composition_h,
+        ],
+        amount: plan.amount,
+        velocity_factor: plan.velocity_factor,
+        weight_normalization: plan.weight_normalization,
     })
 }
 
@@ -201,13 +227,6 @@ where
         };
     };
 
-    if context.cursor_motion_blur > 0.0 {
-        return CursorOverlayPipelinePlan {
-            gpu_overlay: None,
-            skip_cpu_composite: false,
-        };
-    }
-
     if context.cursor_type == CursorType::Circle {
         return CursorOverlayPipelinePlan {
             gpu_overlay: build_cursor_circle_overlay(
@@ -228,31 +247,9 @@ where
         .and_then(|shape| shape_provider(shape, target_height));
     let bitmap_cursor = sample.cursor_id.and_then(&mut bitmap_provider);
 
-    let gpu_overlay = match plan_cursor_raster_source(shape_svg.is_some(), bitmap_cursor.is_some())
-    {
-        CursorRasterSource::SvgShape => shape_svg.take().and_then(|cursor_image| {
-            build_cursor_image_overlay(
-                context,
-                cursor_plan.x,
-                cursor_plan.y,
-                sample.opacity,
-                cursor_image,
-                sample.scale,
-            )
-        }),
-        CursorRasterSource::BitmapImage => bitmap_cursor.and_then(|cursor_image| {
-            let final_scale = (final_cursor_height / cursor_image.height as f32) * sample.scale;
-            build_cursor_image_overlay(
-                context,
-                cursor_plan.x,
-                cursor_plan.y,
-                sample.opacity,
-                cursor_image.clone(),
-                final_scale,
-            )
-        }),
-        CursorRasterSource::FallbackArrow => shape_provider(request.fallback_shape, target_height)
-            .and_then(|cursor_image| {
+    let mut gpu_overlay =
+        match plan_cursor_raster_source(shape_svg.is_some(), bitmap_cursor.is_some()) {
+            CursorRasterSource::SvgShape => shape_svg.take().and_then(|cursor_image| {
                 build_cursor_image_overlay(
                     context,
                     cursor_plan.x,
@@ -262,7 +259,44 @@ where
                     sample.scale,
                 )
             }),
-    };
+            CursorRasterSource::BitmapImage => bitmap_cursor.and_then(|cursor_image| {
+                let final_scale = (final_cursor_height / cursor_image.height as f32) * sample.scale;
+                build_cursor_image_overlay(
+                    context,
+                    cursor_plan.x,
+                    cursor_plan.y,
+                    sample.opacity,
+                    cursor_image.clone(),
+                    final_scale,
+                )
+            }),
+            CursorRasterSource::FallbackArrow => {
+                shape_provider(request.fallback_shape, target_height).and_then(|cursor_image| {
+                    build_cursor_image_overlay(
+                        context,
+                        cursor_plan.x,
+                        cursor_plan.y,
+                        sample.opacity,
+                        cursor_image,
+                        sample.scale,
+                    )
+                })
+            },
+        };
+
+    if let Some(overlay) = gpu_overlay.as_mut() {
+        overlay.motion_blur = build_gpu_motion_blur(
+            context,
+            CursorCompositeState {
+                x: cursor_plan.x,
+                y: cursor_plan.y,
+                velocity_x: sample.velocity_x,
+                velocity_y: sample.velocity_y,
+                opacity: sample.opacity,
+                scale: sample.scale,
+            },
+        );
+    }
 
     CursorOverlayPipelinePlan {
         skip_cpu_composite: gpu_overlay.is_some(),
@@ -510,24 +544,31 @@ mod tests {
     }
 
     #[test]
-    fn gpu_plan_falls_back_to_cpu_when_motion_blur_enabled() {
+    fn gpu_plan_keeps_motion_blur_off_the_cpu_readback_path() {
         let mut context = default_context(CursorType::Auto);
         context.cursor_motion_blur = 0.1;
+
+        let mut sample = default_sample();
+        sample.velocity_x = 0.05;
 
         let plan = plan_cursor_overlay_pipeline(
             &context,
             CursorOverlayFrameRequest {
                 camera_only_opacity: 0.0,
                 zoom_state: ZoomState::identity(),
-                sample: default_sample(),
+                sample,
                 fallback_shape: DummyShape::Arrow,
             },
             |_shape, _target_height| Some(sample_decoded_cursor(12)),
             |_cursor_id| None,
         );
 
-        assert!(!plan.skip_cpu_composite);
-        assert!(plan.gpu_overlay.is_none());
+        assert!(plan.skip_cpu_composite);
+        let overlay = plan.gpu_overlay.expect("GPU cursor overlay");
+        let blur = overlay.motion_blur.expect("GPU motion blur plan");
+        assert!(blur.trail_offset_ndc[0] < 0.0);
+        assert_eq!(blur.trail_offset_ndc[1], 0.0);
+        assert!(blur.amount > 0.0);
     }
 
     #[test]

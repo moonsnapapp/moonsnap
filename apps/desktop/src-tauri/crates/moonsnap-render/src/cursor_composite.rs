@@ -85,9 +85,77 @@ const MOTION_BLUR_VELOCITY_SCALE: f32 = 2.0;
 const MAX_MOTION_PIXELS: f32 = 320.0;
 const MIN_MOTION_THRESHOLD: f32 = 0.01;
 
+/// Reusable motion-blur geometry shared by CPU and GPU cursor compositors.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CursorMotionBlurPlan {
+    /// Furthest trail sample offset in normalized video coordinates.
+    pub trail_offset_x: f32,
+    /// Furthest trail sample offset in normalized video coordinates.
+    pub trail_offset_y: f32,
+    pub amount: f32,
+    pub velocity_factor: f32,
+    pub weight_normalization: f32,
+}
+
 fn smoothstep(low: f32, high: f32, v: f32) -> f32 {
     let t = f32::clamp((v - low) / (high - low), 0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Plan motion blur without touching frame pixels so GPU and CPU paths use the
+/// same thresholds, trail length, and sample weighting.
+pub fn plan_cursor_motion_blur(
+    frame_width: u32,
+    frame_height: u32,
+    cursor: &CursorCompositeState,
+    motion_blur_amount: f32,
+) -> Option<CursorMotionBlurPlan> {
+    let amount = motion_blur_amount.clamp(0.0, MOTION_BLUR_MAX_USER_AMOUNT);
+    if amount <= 0.0 {
+        return None;
+    }
+
+    let velocity_magnitude =
+        (cursor.velocity_x * cursor.velocity_x + cursor.velocity_y * cursor.velocity_y).sqrt();
+    if velocity_magnitude < MOTION_BLUR_MIN_VELOCITY {
+        return None;
+    }
+
+    let velocity_factor = smoothstep(
+        MOTION_BLUR_MIN_VELOCITY,
+        MOTION_BLUR_VELOCITY_RAMP_END,
+        velocity_magnitude,
+    );
+    if velocity_factor <= 0.0 {
+        return None;
+    }
+
+    let frame_diagonal = ((frame_width * frame_width + frame_height * frame_height) as f32).sqrt();
+    if frame_diagonal <= 0.0 {
+        return None;
+    }
+    let motion_pixels = velocity_magnitude * frame_diagonal * MOTION_BLUR_VELOCITY_SCALE;
+    let clamped_motion = motion_pixels.min(MAX_MOTION_PIXELS);
+    let trail_length =
+        ((clamped_motion / frame_diagonal).min(MOTION_BLUR_MAX_TRAIL)) * amount * velocity_factor;
+    if trail_length < MIN_MOTION_THRESHOLD {
+        return None;
+    }
+
+    let trail_sample_count = (MOTION_BLUR_SAMPLES.saturating_sub(1)) as f32;
+    let weight_normalization = if trail_sample_count > 0.0 {
+        MOTION_BLUR_BASE_TRAIL_SAMPLES / trail_sample_count
+    } else {
+        1.0
+    };
+
+    Some(CursorMotionBlurPlan {
+        trail_offset_x: (-cursor.velocity_x / velocity_magnitude) * trail_length,
+        trail_offset_y: (-cursor.velocity_y / velocity_magnitude) * trail_length,
+        amount,
+        velocity_factor,
+        weight_normalization,
+    })
 }
 
 fn sample_cursor_bilinear(cursor_image: &DecodedCursorImage, src_x: f32, src_y: f32) -> [f32; 4] {
@@ -230,8 +298,9 @@ pub fn composite_cursor_with_motion_blur(input: CursorCompositeInput<'_>, motion
         base_scale,
     } = input;
 
-    let motion_blur_amount = motion_blur_amount.clamp(0.0, MOTION_BLUR_MAX_USER_AMOUNT);
-    if motion_blur_amount <= 0.0 {
+    let Some(blur_plan) =
+        plan_cursor_motion_blur(frame_width, frame_height, cursor, motion_blur_amount)
+    else {
         composite_cursor(
             frame_data,
             frame_width,
@@ -242,76 +311,17 @@ pub fn composite_cursor_with_motion_blur(input: CursorCompositeInput<'_>, motion
             base_scale,
         );
         return;
-    }
-
-    let velocity_magnitude =
-        (cursor.velocity_x * cursor.velocity_x + cursor.velocity_y * cursor.velocity_y).sqrt();
-    if velocity_magnitude < MOTION_BLUR_MIN_VELOCITY {
-        composite_cursor(
-            frame_data,
-            frame_width,
-            frame_height,
-            video_bounds,
-            cursor,
-            cursor_image,
-            base_scale,
-        );
-        return;
-    }
-
-    let velocity_factor = smoothstep(
-        MOTION_BLUR_MIN_VELOCITY,
-        MOTION_BLUR_VELOCITY_RAMP_END,
-        velocity_magnitude,
-    );
-    if velocity_factor <= 0.0 {
-        composite_cursor(
-            frame_data,
-            frame_width,
-            frame_height,
-            video_bounds,
-            cursor,
-            cursor_image,
-            base_scale,
-        );
-        return;
-    }
-
-    let frame_diagonal = ((frame_width * frame_width + frame_height * frame_height) as f32).sqrt();
-    let motion_pixels = velocity_magnitude * frame_diagonal * MOTION_BLUR_VELOCITY_SCALE;
-    let clamped_motion = motion_pixels.min(MAX_MOTION_PIXELS);
-
-    let trail_length = ((clamped_motion / frame_diagonal).min(MOTION_BLUR_MAX_TRAIL))
-        * motion_blur_amount
-        * velocity_factor;
-    if trail_length < MIN_MOTION_THRESHOLD {
-        composite_cursor(
-            frame_data,
-            frame_width,
-            frame_height,
-            video_bounds,
-            cursor,
-            cursor_image,
-            base_scale,
-        );
-        return;
-    }
-
-    let dir_x = -cursor.velocity_x / velocity_magnitude;
-    let dir_y = -cursor.velocity_y / velocity_magnitude;
-    let trail_sample_count = (MOTION_BLUR_SAMPLES.saturating_sub(1)) as f32;
-    let weight_normalization = if trail_sample_count > 0.0 {
-        MOTION_BLUR_BASE_TRAIL_SAMPLES / trail_sample_count
-    } else {
-        1.0
     };
 
     for i in (1..MOTION_BLUR_SAMPLES).rev() {
         let t = i as f32 / (MOTION_BLUR_SAMPLES - 1) as f32;
         let eased_t = smoothstep(0.0, 1.0, t);
-        let offset_x = dir_x * trail_length * eased_t;
-        let offset_y = dir_y * trail_length * eased_t;
-        let weight = (1.0 - t * 0.75) * motion_blur_amount * velocity_factor * weight_normalization;
+        let offset_x = blur_plan.trail_offset_x * eased_t;
+        let offset_y = blur_plan.trail_offset_y * eased_t;
+        let weight = (1.0 - t * 0.75)
+            * blur_plan.amount
+            * blur_plan.velocity_factor
+            * blur_plan.weight_normalization;
         if weight <= 0.0 {
             continue;
         }

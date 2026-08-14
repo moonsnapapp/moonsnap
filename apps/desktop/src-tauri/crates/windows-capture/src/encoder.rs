@@ -1180,6 +1180,17 @@ impl VideoEncoder {
         })
     }
 
+    fn join_failed_transcode_thread(&mut self) -> Result<(), VideoEncoderError> {
+        if !self.error_notify.load(atomic::Ordering::Relaxed) {
+            return Ok(());
+        }
+        let Some(thread) = self.transcode_thread.take() else {
+            return Ok(());
+        };
+        thread.join().expect("Failed to join transcode thread")?;
+        Ok(())
+    }
+
     fn build_padded_surface(
         &mut self,
         frame: &Frame,
@@ -1281,11 +1292,7 @@ impl VideoEncoder {
             timestamp,
         )))?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(t) = self.transcode_thread.take() {
-                t.join().expect("Failed to join transcode thread")?;
-            }
-        }
+        self.join_failed_transcode_thread()?;
 
         Ok(())
     }
@@ -1339,11 +1346,7 @@ impl VideoEncoder {
             timestamp,
         )))?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(thread) = self.transcode_thread.take() {
-                thread.join().expect("Failed to join transcode thread")?;
-            }
-        }
+        self.join_failed_transcode_thread()?;
 
         Ok(())
     }
@@ -1406,11 +1409,7 @@ impl VideoEncoder {
         // Advance counter after stamping
         self.audio_samples_sent = self.audio_samples_sent.saturating_add(frames_in_buf as u64);
 
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(t) = self.transcode_thread.take() {
-                t.join().expect("Failed to join transcode thread")?;
-            }
-        }
+        self.join_failed_transcode_thread()?;
 
         Ok(())
     }
@@ -1445,11 +1444,7 @@ impl VideoEncoder {
             timestamp,
         )))?;
 
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(t) = self.transcode_thread.take() {
-                t.join().expect("Failed to join transcode thread")?;
-            }
-        }
+        self.join_failed_transcode_thread()?;
 
         Ok(())
     }
@@ -1480,11 +1475,7 @@ impl VideoEncoder {
 
         self.audio_samples_sent = self.audio_samples_sent.saturating_add(frames_in_buf as u64);
 
-        if self.error_notify.load(atomic::Ordering::Relaxed) {
-            if let Some(t) = self.transcode_thread.take() {
-                t.join().expect("Failed to join transcode thread")?;
-            }
-        }
+        self.join_failed_transcode_thread()?;
 
         Ok(())
     }
