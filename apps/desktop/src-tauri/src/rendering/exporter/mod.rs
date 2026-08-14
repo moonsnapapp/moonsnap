@@ -78,7 +78,10 @@ use moonsnap_render::zoom::{
 // Re-export submodule functions used externally
 pub use ffmpeg::emit_progress;
 
-use ffmpeg::start_ffmpeg_encoder;
+use ffmpeg::{probe_and_validate_encoded_output, start_ffmpeg_encoder};
+
+const EXPORT_OUTPUT_VALIDATION_ERROR_PREFIX: &str = "Export output validation failed: ";
+const EXPORT_ENCODER_FAILURE_PREFIX: &str = "FFmpeg encoding failed";
 
 fn emit_job_progress(
     app: &AppHandle,
@@ -378,10 +381,83 @@ fn apply_cpu_compositing(pending: &mut PendingCpuWork, ctx: &CpuCompositeCtx) {
     );
 }
 
+pub async fn export_video_gpu(
+    app: AppHandle,
+    project: VideoProject,
+    output_path: String,
+    job_id: String,
+) -> Result<ExportResult, String> {
+    let mut attempt_project = project;
+    let mut retried = false;
+
+    loop {
+        let result = export_video_gpu_once(
+            app.clone(),
+            attempt_project.clone(),
+            output_path.clone(),
+            job_id.clone(),
+        )
+        .await;
+
+        match result {
+            Ok(result) => return Ok(result),
+            Err(error) if !retried && error.starts_with(EXPORT_OUTPUT_VALIDATION_ERROR_PREFIX) => {
+                retried = true;
+                log::warn!(
+                    "[EXPORT] Encoded output was incomplete; retrying once with a fresh GPU renderer: {error}"
+                );
+                emit_job_progress(
+                    &app,
+                    &job_id,
+                    0.0,
+                    ExportStage::Preparing,
+                    "Retrying after an incomplete render...",
+                );
+            },
+            Err(error)
+                if !retried
+                    && attempt_project.export.prefer_hardware_encoding == Some(true)
+                    && error.starts_with(EXPORT_ENCODER_FAILURE_PREFIX) =>
+            {
+                retried = true;
+                attempt_project.export.prefer_hardware_encoding = Some(false);
+                let _ = std::fs::remove_file(&output_path);
+                log::warn!("[EXPORT] Hardware encode failed; retrying once with x264: {error}");
+                emit_job_progress(
+                    &app,
+                    &job_id,
+                    0.0,
+                    ExportStage::Preparing,
+                    "Hardware encoding failed; retrying with x264...",
+                );
+            },
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn export_video_segments(project: &VideoProject) -> Vec<TrimSegment> {
+    if !project.timeline.segments.is_empty() {
+        return project.timeline.segments.clone();
+    }
+
+    let speed = normalized_segment_speed(project.timeline.speed);
+    if speed <= 1.0 || project.timeline.out_point <= project.timeline.in_point {
+        return Vec::new();
+    }
+
+    vec![TrimSegment {
+        id: "legacy-global-speed".to_string(),
+        source_start_ms: project.timeline.in_point,
+        source_end_ms: project.timeline.out_point,
+        speed: speed as f32,
+    }]
+}
+
 /// Export a video project using GPU rendering.
 ///
 /// Uses streaming decoders (1 FFmpeg process each) instead of per-frame spawning.
-pub async fn export_video_gpu(
+async fn export_video_gpu_once(
     app: AppHandle,
     project: VideoProject,
     output_path: String,
@@ -449,12 +525,11 @@ pub async fn export_video_gpu(
     // RGBA uploads match the pre-allocated even-sized export texture.
     let force_even_source_crop = export_plan.force_even_source_crop;
 
-    let duration_secs = timeline_plan.duration_secs;
     let total_output_frames = timeline_plan.total_output_frames;
     let has_segments = timeline_plan.has_segments;
     let screen_path = Path::new(&decode_plan.screen_video_path);
-    let segmented_video_plan =
-        build_segmented_video_decode_plan(screen_path, &project.timeline.segments, fps);
+    let video_segments = export_video_segments(&project);
+    let segmented_video_plan = build_segmented_video_decode_plan(screen_path, &video_segments, fps);
     let uses_segmented_video_filter = segmented_video_plan.is_some();
     if let Some(plan) = &segmented_video_plan {
         log::info!(
@@ -487,7 +562,7 @@ pub async fn export_video_gpu(
         timeline_plan.effective_duration_ms,
         decode_start_ms,
         decode_end_ms,
-        project.timeline.segments.len(),
+        video_segments.len(),
         total_decode_frames,
         total_output_frames
     );
@@ -597,8 +672,7 @@ pub async fn export_video_gpu(
         let webcam_path = Path::new(path);
         let mut decoder = StreamDecoder::new(webcam_path, decode_start_ms, decode_end_ms)?;
         if uses_segmented_video_filter {
-            if let Some(plan) =
-                build_segmented_video_decode_plan(webcam_path, &project.timeline.segments, fps)
+            if let Some(plan) = build_segmented_video_decode_plan(webcam_path, &video_segments, fps)
             {
                 decoder.start_with_inputs(plan.input_args, Some(&plan.filter))?;
             } else {
@@ -668,7 +742,11 @@ pub async fn export_video_gpu(
     let stdin = ffmpeg.stdin.take().ok_or("Failed to get FFmpeg stdin")?;
 
     // Spawn encode task for pipeline parallelism
-    let (encode_tx, encode_handle) = spawn_encode_task(stdin);
+    let expected_rgba_frame_size = (out_w as usize)
+        .checked_mul(out_h as usize)
+        .and_then(|pixels| pixels.checked_mul(4))
+        .ok_or_else(|| format!("Export dimensions are too large: {out_w}x{out_h}"))?;
+    let (encode_tx, encode_handle) = spawn_encode_task(stdin, expected_rgba_frame_size);
 
     // Create zoom interpolator
     let zoom_interpolator = ZoomInterpolator::new(&project.zoom);
@@ -1410,6 +1488,33 @@ pub async fn export_video_gpu(
     }
     let file_size_bytes = completed_summary.file_size_bytes;
 
+    let output_timing = match probe_and_validate_encoded_output(
+        &output_path,
+        total_output_frames,
+        fps,
+    ) {
+        Ok(timing) => timing,
+        Err(error) => {
+            log::error!(
+                "[EXPORT] Rejecting incomplete output: {error}; planned_frames={total_output_frames}, fps={fps}"
+            );
+            if let Err(remove_error) = std::fs::remove_file(&output_path) {
+                log::warn!(
+                    "[EXPORT] Failed to remove invalid output '{}': {remove_error}",
+                    output_path.display()
+                );
+            }
+            return Err(format!("{EXPORT_OUTPUT_VALIDATION_ERROR_PREFIX}{error}"));
+        },
+    };
+
+    log::info!(
+        "[EXPORT] Validated output timing: video={:.3}s audio={:?} frames={:?}",
+        output_timing.video_duration_secs,
+        output_timing.audio_duration_secs,
+        output_timing.video_frames
+    );
+
     emit_job_progress(
         &app,
         &job_id,
@@ -1426,7 +1531,7 @@ pub async fn export_video_gpu(
 
     Ok(ExportResult {
         output_path: output_path.to_string_lossy().into_owned(),
-        duration_secs,
+        duration_secs: output_timing.video_duration_secs,
         file_size_bytes,
         format: project.export.format,
     })

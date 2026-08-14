@@ -631,6 +631,17 @@ pub fn build_mp4_video_args(encoder_config: &EncoderConfig, fps: u32) -> Vec<Str
         encoder_config.preset.clone(),
         "-pix_fmt".to_string(),
         "yuv420p".to_string(),
+        // The compositor produces SDR sRGB content and the NV12 fast path uses
+        // BT.709 limited-range conversion. Tag that contract explicitly so
+        // players do not guess a different matrix/range.
+        "-color_primaries".to_string(),
+        "bt709".to_string(),
+        "-color_trc".to_string(),
+        "bt709".to_string(),
+        "-colorspace".to_string(),
+        "bt709".to_string(),
+        "-color_range".to_string(),
+        "tv".to_string(),
         // Keyframe every 1 second for precise seeking
         "-g".to_string(),
         fps.to_string(),
@@ -734,6 +745,10 @@ mod tests {
         let args = build_mp4_video_args(&cfg, 30);
         assert!(args.contains(&"h264_nvenc".to_string()));
         assert!(args.contains(&"-rc-lookahead".to_string()));
+        assert!(args
+            .windows(2)
+            .any(|pair| pair == ["-color_primaries", "bt709"]));
+        assert!(args.windows(2).any(|pair| pair == ["-color_range", "tv"]));
         assert!(!args.contains(&"-x264-params".to_string()));
     }
 

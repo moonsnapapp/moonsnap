@@ -52,8 +52,16 @@ pub fn spawn_decode_task(
 /// Returns the sender and task handle for cleanup.
 pub fn spawn_encode_task(
     mut stdin: ChildStdin,
+    expected_frame_size: usize,
 ) -> (mpsc::Sender<Vec<u8>>, JoinHandle<Result<(), String>>) {
     shared_pipeline::spawn_encode_task(move |rgba_data| {
+        if rgba_data.len() != expected_frame_size {
+            return Err(format!(
+                "Invalid RGBA frame size: received {} bytes, expected {}",
+                rgba_data.len(),
+                expected_frame_size
+            ));
+        }
         stdin
             .write_all(rgba_data)
             .map_err(|e| format!("FFmpeg write failed: {}", e))

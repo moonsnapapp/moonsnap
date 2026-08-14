@@ -137,6 +137,10 @@ fn normalized_trim_segment_speed(speed: f32) -> f64 {
     }
 }
 
+fn normalized_timeline_speed(speed: f32) -> f64 {
+    normalized_trim_segment_speed(speed)
+}
+
 fn trim_segment_timeline_duration_ms(segment: &TrimSegment) -> u64 {
     let source_duration = segment
         .source_end_ms
@@ -185,7 +189,9 @@ impl TimelineState {
     /// Otherwise returns out_point - in_point.
     pub fn effective_duration_ms(&self) -> u64 {
         if self.segments.is_empty() {
-            self.out_point - self.in_point
+            ((self.out_point.saturating_sub(self.in_point) as f64)
+                / normalized_timeline_speed(self.speed))
+            .round() as u64
         } else {
             self.segments
                 .iter()
@@ -199,8 +205,14 @@ impl TimelineState {
     /// Returns None if timeline_time is out of range.
     pub fn timeline_to_source(&self, timeline_time_ms: u64) -> Option<u64> {
         if self.segments.is_empty() {
-            // No segments - simple offset from in_point
-            Some(self.in_point + timeline_time_ms)
+            // Legacy projects can store a global speed without explicit segments.
+            let source_offset =
+                (timeline_time_ms as f64 * normalized_timeline_speed(self.speed)).round() as u64;
+            Some(
+                self.in_point
+                    .saturating_add(source_offset)
+                    .min(self.out_point),
+            )
         } else {
             let mut accumulated = 0u64;
             for segment in &self.segments {
@@ -251,9 +263,13 @@ impl TimelineState {
     /// Returns None if source_time is not in any kept segment.
     pub fn source_to_timeline(&self, source_time_ms: u64) -> Option<u64> {
         if self.segments.is_empty() {
-            // No segments - simple offset from in_point
+            // No segments - apply the legacy global speed contract.
             if source_time_ms >= self.in_point && source_time_ms <= self.out_point {
-                Some(source_time_ms - self.in_point)
+                Some(
+                    ((source_time_ms - self.in_point) as f64
+                        / normalized_timeline_speed(self.speed))
+                    .round() as u64,
+                )
             } else {
                 None
             }
@@ -1219,5 +1235,20 @@ mod tests {
 
         assert_eq!(none, "\"none\"");
         assert_eq!(typewriter, "\"typeWriter\"");
+    }
+
+    #[test]
+    fn legacy_global_speed_uses_the_same_timeline_mapping_as_segment_speed() {
+        let timeline = TimelineState {
+            duration_ms: 10_000,
+            in_point: 1_000,
+            out_point: 9_000,
+            speed: 2.0,
+            segments: Vec::new(),
+        };
+
+        assert_eq!(timeline.effective_duration_ms(), 4_000);
+        assert_eq!(timeline.timeline_to_source(1_500), Some(4_000));
+        assert_eq!(timeline.source_to_timeline(4_000), Some(1_500));
     }
 }

@@ -58,6 +58,27 @@ fn builds_segmented_video_decode_plan_with_seek_inputs_speed_and_concat() {
 }
 
 #[test]
+fn legacy_global_speed_is_exported_through_the_segmented_video_path() {
+    let mut project = VideoProject::new("screen.mp4", 1920, 1080, 8_000, 30);
+    project.timeline.in_point = 1_000;
+    project.timeline.out_point = 7_000;
+    project.timeline.speed = 2.0;
+
+    let segments = super::export_video_segments(&project);
+
+    assert_eq!(segments.len(), 1);
+    assert_eq!(segments[0].source_start_ms, 1_000);
+    assert_eq!(segments[0].source_end_ms, 7_000);
+    assert_eq!(segments[0].speed, 2.0);
+    let plan =
+        super::build_segmented_video_decode_plan(std::path::Path::new("screen.mp4"), &segments, 30)
+            .expect("legacy speed decode plan");
+    assert!(plan
+        .filter
+        .contains("[0:v]setpts=(PTS-STARTPTS)/2.000000[v0]"));
+}
+
+#[test]
 fn test_nv12_fast_path_requires_even_source_dimensions() {
     assert!(can_use_nv12_fast_path(1920, 1080, false, 0, 0, 0, 0));
     assert!(!can_use_nv12_fast_path(2035, 1102, false, 0, 0, 0, 0));
