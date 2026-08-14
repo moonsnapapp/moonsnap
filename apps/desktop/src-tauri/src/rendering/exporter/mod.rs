@@ -86,7 +86,9 @@ use moonsnap_render::zoom::{
 // Re-export submodule functions used externally
 pub use ffmpeg::emit_progress;
 
-use ffmpeg::{probe_and_validate_encoded_output, start_ffmpeg_encoder};
+use ffmpeg::{
+    mux_native_video_with_audio, probe_and_validate_encoded_output, start_ffmpeg_encoder,
+};
 
 const EXPORT_OUTPUT_VALIDATION_ERROR_PREFIX: &str = "Export output validation failed: ";
 const EXPORT_ENCODER_FAILURE_PREFIX: &str = "FFmpeg encoding failed";
@@ -295,15 +297,16 @@ const EXPORT_TIMING_TOTAL_WARN_FACTOR: f64 = 1.10;
 fn log_export_timing_window(summary: FrameTimingAverages, fps: u32) {
     let safe_fps = fps.max(1);
     let frame_budget_ms = 1000.0 / safe_fps as f64;
-    let compose_ms = summary.gpu_ms + summary.cpu_ms + summary.readback_ms;
 
     log::info!(
-        "[EXPORT_TIMING] window_frames={} fps={} frame_budget_ms={:.2} decode_ms={:.2} compose_ms={:.2} encode_ms={:.2} total_ms={:.2}",
+        "[EXPORT_TIMING] window_frames={} fps={} frame_budget_ms={:.2} decode_ms={:.2} cpu_prepare_ms={:.2} gpu_compose_ms={:.2} readback_ms={:.2} encode_ms={:.2} total_ms={:.2}",
         summary.frame_count,
         safe_fps,
         frame_budget_ms,
         summary.decode_ms,
-        compose_ms,
+        summary.cpu_ms,
+        summary.gpu_ms,
+        summary.readback_ms,
         summary.encode_ms,
         summary.total_ms,
     );
@@ -321,7 +324,9 @@ fn log_export_timing_window(summary: FrameTimingAverages, fps: u32) {
 
     for (stage, stage_ms) in [
         ("decode", summary.decode_ms),
-        ("compose", compose_ms),
+        ("cpu_prepare", summary.cpu_ms),
+        ("gpu_compose", summary.gpu_ms),
+        ("readback", summary.readback_ms),
         ("encode", summary.encode_ms),
     ] {
         if stage_ms > frame_budget_ms {
@@ -829,35 +834,61 @@ async fn export_video_gpu_once(
     );
 
     #[cfg(target_os = "windows")]
-    let native_encoder = match native_export_compatibility(&project, renderer.backend()) {
+    let (native_encoder, mut native_video_path) = match native_export_compatibility(
+        &project,
+        renderer.backend(),
+    ) {
         Ok(()) => {
             let bitrate = export_bitrate(out_w, out_h, fps, project.export.quality);
-            match NativeSurfaceEncoder::new(
-                renderer.device(),
-                renderer.queue(),
-                &output_path,
-                out_w,
-                out_h,
-                fps,
-                bitrate,
-            ) {
-                Ok(encoder) => {
-                    log::info!(
-                        "[EXPORT] Native zero-copy Media Foundation path active: D3D12 -> D3D11On12 ring -> H.264, bitrate={bitrate}"
-                    );
-                    Some(encoder)
+            let parent = output_path.parent().unwrap_or_else(|| Path::new("."));
+            match tempfile::Builder::new()
+                .prefix(".moonsnap-native-")
+                .suffix(".mp4")
+                .tempfile_in(parent)
+            {
+                Ok(staging_file) => {
+                    let staging_path = staging_file.into_temp_path();
+                    if let Err(error) = std::fs::remove_file(&staging_path) {
+                        log::warn!(
+                            "[EXPORT] Failed to prepare native staging path; falling back to FFmpeg NV12: {error}"
+                        );
+                        (None, None)
+                    } else {
+                        match NativeSurfaceEncoder::new(
+                            renderer.device(),
+                            renderer.queue(),
+                            &staging_path,
+                            out_w,
+                            out_h,
+                            fps,
+                            bitrate,
+                        ) {
+                            Ok(encoder) => {
+                                log::info!(
+                                    "[EXPORT] Native zero-copy Media Foundation path active: D3D12 -> D3D11On12 ring -> H.264, bitrate={bitrate}"
+                                );
+                                (Some(encoder), Some(staging_path))
+                            },
+                            Err(error) => {
+                                log::warn!(
+                                    "[EXPORT] Native Media Foundation initialization failed; falling back to FFmpeg NV12: {error}"
+                                );
+                                (None, None)
+                            },
+                        }
+                    }
                 },
                 Err(error) => {
                     log::warn!(
-                        "[EXPORT] Native Media Foundation initialization failed; falling back to FFmpeg NV12: {error}"
+                        "[EXPORT] Failed to create native staging file; falling back to FFmpeg NV12: {error}"
                     );
-                    None
+                    (None, None)
                 },
             }
         },
         Err(reason) => {
             log::debug!("[EXPORT] Native Media Foundation path unavailable: {reason}");
-            None
+            (None, None)
         },
     };
     #[cfg(target_os = "windows")]
@@ -1134,6 +1165,7 @@ async fn export_video_gpu_once(
                 .timing
                 .add_readback_us(t_readback_start.elapsed().as_micros() as u64);
         }
+        let t_cpu_start = std::time::Instant::now();
 
         let current_webcam_frame = bundle.webcam_frame;
         let decoded_source_time_ms = decode_start_ms.saturating_add(bundle.screen_frame.timestamp_ms);
@@ -1161,6 +1193,9 @@ async fn export_video_gpu_once(
 
         // Skip decoded frames that fall in deleted regions.
         if should_skip_frame {
+            loop_state
+                .timing
+                .add_cpu_us(t_cpu_start.elapsed().as_micros() as u64);
             if let Some(prev) = loop_state.pending_frame.take() {
                 let t_encode_start = std::time::Instant::now();
                 let sent_count = prev.output_frame_idx + 1;
@@ -1440,6 +1475,9 @@ async fn export_video_gpu_once(
         };
 
         // === GPU submit phase (non-blocking) ===
+        loop_state
+            .timing
+            .add_cpu_us(t_cpu_start.elapsed().as_micros() as u64);
         let t_gpu_start = std::time::Instant::now();
 
         // Composite: base frame (background, video, webcam) + captions (glyphon)
@@ -1465,11 +1503,19 @@ async fn export_video_gpu_once(
             compositor.render_cursor_overlay(output_texture, cursor_overlay);
         }
 
+        loop_state
+            .timing
+            .add_gpu_us(t_gpu_start.elapsed().as_micros() as u64);
+
         #[cfg(target_os = "windows")]
         if let Some(native_encoder) = ctx.native_encoder.as_mut() {
+            let t_encode_start = std::time::Instant::now();
             native_encoder
                 .submit_frame(output_texture, loop_state.output_frame_count, fps)
                 .map_err(|error| format!("{NATIVE_ENCODER_FAILURE_PREFIX}: {error}"))?;
+            loop_state
+                .timing
+                .add_encode_us(t_encode_start.elapsed().as_micros() as u64);
             let sent_count = loop_state.output_frame_count + 1;
             job_runner.on_frame_sent(sent_count, |progress| {
                 emit_job_progress(
@@ -1486,6 +1532,7 @@ async fn export_video_gpu_once(
 
         // A staging buffer remains mapped until the encoder has written it.
         // Await reuse only when the three-frame ring actually catches up.
+        let t_readback_submit_start = std::time::Instant::now();
         let recycled_staging_rx = ctx.recycled_staging_rx.as_mut().ok_or_else(|| {
             "FFmpeg staging recycle channel is unavailable".to_string()
         })?;
@@ -1500,6 +1547,9 @@ async fn export_video_gpu_once(
         let readback_ticket =
             rgba_to_nv12.submit_readback(&staging_buffers[loop_state.buf_idx]);
         readback_tickets[loop_state.buf_idx] = Some(readback_ticket);
+        loop_state
+            .timing
+            .add_readback_us(t_readback_submit_start.elapsed().as_micros() as u64);
 
         // Send frame N-2 to the encoder without copying its mapped bytes.
         if let Some(prev) = loop_state.pending_frame.take() {
@@ -1532,10 +1582,6 @@ async fn export_video_gpu_once(
             zoom_state,
         );
         }
-
-        loop_state
-            .timing
-            .add_gpu_us(t_gpu_start.elapsed().as_micros() as u64);
 
         loop_state.output_frame_count += 1;
         if let Some(summary) = loop_state.timing.finish_frame() {
@@ -1629,14 +1675,6 @@ async fn export_video_gpu_once(
                 Ok(Err(error)) => log::warn!("[EXPORT] Decode issue during cancel: {error}"),
                 Err(error) => log::warn!("[EXPORT] Decode task join issue during cancel: {error}"),
             }
-            if let Err(error) = std::fs::remove_file(&output_path) {
-                if error.kind() != std::io::ErrorKind::NotFound {
-                    log::warn!(
-                        "[EXPORT] Failed to remove cancelled native output '{}': {error}",
-                        output_path.display()
-                    );
-                }
-            }
             emit_job_progress(
                 &app,
                 &job_id,
@@ -1697,6 +1735,26 @@ async fn export_video_gpu_once(
             Ok(Ok(())) => {},
             Ok(Err(error)) => log::warn!("[EXPORT] Decode task issue: {error}"),
             Err(error) => log::warn!("[EXPORT] Decode task join issue: {error}"),
+        }
+        let native_video_path = native_video_path.take().ok_or_else(|| {
+            format!("{NATIVE_ENCODER_FAILURE_PREFIX}: native staging path is unavailable")
+        })?;
+        let muxed = mux_native_video_with_audio(&project, &native_video_path, &output_path)
+            .map_err(|error| format!("{NATIVE_ENCODER_FAILURE_PREFIX}: {error}"))?;
+        if !muxed {
+            if let Err(error) = std::fs::remove_file(&output_path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!(
+                        "{NATIVE_ENCODER_FAILURE_PREFIX}: failed to replace existing output: {error}"
+                    ));
+                }
+            }
+            native_video_path.persist(&output_path).map_err(|error| {
+                format!(
+                    "{NATIVE_ENCODER_FAILURE_PREFIX}: failed to promote native output: {}",
+                    error.error
+                )
+            })?;
         }
         std::fs::metadata(&output_path)
             .map_err(|error| format!("Failed to inspect native export output: {error}"))?

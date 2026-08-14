@@ -9,7 +9,6 @@ use std::path::Path;
 use std::sync::mpsc;
 
 use moonsnap_domain::video_project::{ExportFormat, VideoProject};
-use moonsnap_export::ffmpeg_plan::prepare_audio_input_request;
 use windows::core::{IUnknown, Interface};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DSurface;
 use windows::Win32::Graphics::Direct3D11::{
@@ -467,18 +466,6 @@ pub fn native_export_compatibility(
         return Err("hardware encoding preference is disabled".to_string());
     }
 
-    let audio = prepare_audio_input_request(project, 0, || Ok("typewriter-audio".to_string()))?;
-    let has_system_audio = !audio.system_muted
-        && audio.system_volume > 0.0
-        && (audio.system_audio_path.is_some() || audio.embedded_audio_path.is_some());
-    let has_microphone_audio = !audio.microphone_muted
-        && audio.microphone_volume > 0.0
-        && audio.microphone_audio_path.is_some();
-    let has_audio =
-        has_system_audio || has_microphone_audio || !audio.typewriter_windows.is_empty();
-    if has_audio {
-        return Err("audio mixing requires the FFmpeg export path".to_string());
-    }
     Ok(())
 }
 

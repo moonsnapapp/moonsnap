@@ -6,8 +6,9 @@ use std::process::{Child, Stdio};
 use moonsnap_domain::video_export::{ExportProgress, ExportStage};
 use moonsnap_export::encoder_selection::select_encoder_with_probe;
 use moonsnap_export::ffmpeg_plan::{
-    build_encoder_args, collect_source_audio_segments, prepare_audio_input_request,
-    EncoderArgsBuildRequest, RawVideoPixelFormat,
+    build_encoder_args, build_video_copy_audio_mux_args, collect_source_audio_segments,
+    prepare_audio_input_request, AudioInputBuildRequest, EncoderArgsBuildRequest,
+    RawVideoPixelFormat, VideoCopyAudioMuxArgsBuildRequest,
 };
 use moonsnap_export::temp_file::stage_embedded_temp_file;
 use tauri::{AppHandle, Emitter};
@@ -143,6 +144,59 @@ fn ensure_typewriter_loop_sound_file() -> Result<PathBuf, String> {
     stage_embedded_temp_file(TYPEWRITER_LOOP_AUDIO_FILE_NAME, TYPEWRITER_LOOP_AUDIO_BYTES)
 }
 
+fn prepare_export_audio_input_request(
+    project: &VideoProject,
+    start_input_index: usize,
+) -> Result<AudioInputBuildRequest, String> {
+    prepare_audio_input_request(project, start_input_index, || {
+        Ok(ensure_typewriter_loop_sound_file()?
+            .to_string_lossy()
+            .to_string())
+    })
+}
+
+/// Add the project's shared audio mix to a native-encoded video without re-encoding video.
+/// Returns `false` when the project is silent and no mux is needed.
+pub fn mux_native_video_with_audio(
+    project: &VideoProject,
+    native_video_path: &Path,
+    output_path: &Path,
+) -> Result<bool, String> {
+    let ffmpeg_path = moonsnap_media::ffmpeg::find_ffmpeg().ok_or("FFmpeg not found")?;
+    let audio_input_request = prepare_export_audio_input_request(project, 1)?;
+    let Some(args) = build_video_copy_audio_mux_args(&VideoCopyAudioMuxArgsBuildRequest {
+        video_input_path: native_video_path.to_string_lossy().into_owned(),
+        output_path: output_path.to_string_lossy().into_owned(),
+        audio_input_request,
+        source_audio_segments: collect_source_audio_segments(project),
+    })?
+    else {
+        return Ok(false);
+    };
+
+    log::info!(
+        "[EXPORT] Native audio mux (video stream copy): ffmpeg {}",
+        args.join(" ")
+    );
+    let output = moonsnap_media::ffmpeg::create_hidden_command(&ffmpeg_path)
+        .args(&args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|error| format!("Failed to start FFmpeg audio mux: {error}"))?;
+
+    if !output.status.success() {
+        return Err(format!(
+            "FFmpeg audio mux failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        ));
+    }
+
+    Ok(true)
+}
+
 /// Start FFmpeg process for encoding raw stdin frames.
 pub fn start_ffmpeg_encoder(
     project: &VideoProject,
@@ -155,11 +209,7 @@ pub fn start_ffmpeg_encoder(
     let ffmpeg_path = moonsnap_media::ffmpeg::find_ffmpeg().ok_or("FFmpeg not found")?;
 
     // Track audio inputs for filter graph. Input 0 is always video (stdin).
-    let audio_input_request = prepare_audio_input_request(project, 1, || {
-        Ok(ensure_typewriter_loop_sound_file()?
-            .to_string_lossy()
-            .to_string())
-    })?;
+    let audio_input_request = prepare_export_audio_input_request(project, 1)?;
     let mp4_encoder_config = if matches!(project.export.format, ExportFormat::Mp4) {
         let prefer_hardware = project.export.prefer_hardware_encoding.unwrap_or(false);
         let encoder_config = select_encoder_with_probe(

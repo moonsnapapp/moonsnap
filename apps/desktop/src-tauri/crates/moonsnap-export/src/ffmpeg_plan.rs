@@ -42,6 +42,8 @@ pub struct AudioInput {
     pub input_index: usize,
     pub volume: f32,
     pub source: AudioInputSource,
+    pub fade_in_secs: f32,
+    pub fade_out_secs: f32,
 }
 
 /// How a given audio input should be aligned in the export timeline.
@@ -100,6 +102,22 @@ pub struct AudioInputBuildRequest {
     pub microphone_muted: bool,
     pub system_volume: f32,
     pub microphone_volume: f32,
+    /// Extensible timeline-aligned inputs such as music, sound effects, and voice-over.
+    pub timeline_tracks: Vec<TimelineAudioTrackInput>,
+}
+
+/// A file-backed audio track placed in one or more output-timeline windows.
+///
+/// New sound-effect and voice-over project types should normalize into this
+/// structure so every exporter shares the same trim/mix behavior.
+#[derive(Debug, Clone)]
+pub struct TimelineAudioTrackInput {
+    pub path: String,
+    pub volume: f32,
+    pub windows: Vec<AudioSegment>,
+    pub loop_input: bool,
+    pub fade_in_secs: f32,
+    pub fade_out_secs: f32,
 }
 
 /// Build audio-input request from project settings.
@@ -146,6 +164,32 @@ where
     } else {
         Some(stage_typewriter_loop_audio()?)
     };
+    let timeline_duration_secs: f64 = collect_source_audio_segments(project)
+        .iter()
+        .map(AudioSegment::timeline_duration_sec)
+        .sum();
+    let timeline_tracks = project
+        .sources
+        .background_music
+        .as_ref()
+        .filter(|path| std::path::Path::new(path).exists())
+        .filter(|_| !project.audio.music_muted && project.audio.music_volume > 0.0)
+        .filter(|_| timeline_duration_secs > 0.0)
+        .map(|path| {
+            vec![TimelineAudioTrackInput {
+                path: path.clone(),
+                volume: project.audio.music_volume,
+                windows: vec![AudioSegment {
+                    start_sec: 0.0,
+                    end_sec: timeline_duration_secs,
+                    speed: 1.0,
+                }],
+                loop_input: true,
+                fade_in_secs: project.audio.music_fade_in_secs,
+                fade_out_secs: project.audio.music_fade_out_secs,
+            }]
+        })
+        .unwrap_or_default();
 
     Ok(AudioInputBuildRequest {
         start_input_index,
@@ -158,6 +202,7 @@ where
         microphone_muted: project.audio.microphone_muted,
         system_volume: project.audio.system_volume,
         microphone_volume: project.audio.microphone_volume,
+        timeline_tracks,
     })
 }
 
@@ -322,9 +367,26 @@ pub fn build_audio_filter(
 
     let mut filter_parts: Vec<String> = Vec::new();
     let mut final_labels: Vec<String> = Vec::new();
+    let total_dur: f64 = source_segments
+        .iter()
+        .map(AudioSegment::timeline_duration_sec)
+        .sum();
 
     for (input_idx, input) in audio_inputs.iter().enumerate() {
         let base_label = format!("a{}_base", input_idx);
+        let (fade_start_secs, fade_end_secs) = match &input.source {
+            AudioInputSource::SourceTrack => (0.0, total_dur),
+            AudioInputSource::TimelineWindows(windows) => windows
+                .iter()
+                .filter(|window| window.end_sec > window.start_sec)
+                .fold((f64::INFINITY, 0.0_f64), |(start, end), window| {
+                    (
+                        start.min(window.start_sec.max(0.0)),
+                        end.max(window.end_sec),
+                    )
+                }),
+        };
+        let fade_span_secs = (fade_end_secs - fade_start_secs).max(0.0);
 
         match &input.source {
             AudioInputSource::SourceTrack => {
@@ -441,10 +503,24 @@ pub fn build_audio_filter(
         }
 
         let vol_label = format!("a{}_vol", input_idx);
-        filter_parts.push(format!(
-            "[{}]volume={:.2}[{}]",
-            base_label, input.volume, vol_label
-        ));
+        let mut volume_filter = format!("[{}]volume={:.2}", base_label, input.volume);
+        if input.fade_in_secs > 0.0 && fade_span_secs > 0.0 {
+            let fade_duration = f64::from(input.fade_in_secs).min(fade_span_secs);
+            volume_filter.push_str(&format!(
+                ",afade=t=in:st={:.3}:d={:.3}",
+                fade_start_secs, fade_duration
+            ));
+        }
+        if input.fade_out_secs > 0.0 && fade_span_secs > 0.0 {
+            let fade_duration = f64::from(input.fade_out_secs).min(fade_span_secs);
+            volume_filter.push_str(&format!(
+                ",afade=t=out:st={:.3}:d={:.3}",
+                fade_end_secs - fade_duration,
+                fade_duration
+            ));
+        }
+        volume_filter.push_str(&format!("[{}]", vol_label));
+        filter_parts.push(volume_filter);
         final_labels.push(format!("[{}]", vol_label));
     }
 
@@ -470,10 +546,6 @@ pub fn build_audio_filter(
 
     // Pad with silence so sparse SFX tracks don't truncate the video when using -shortest.
     // Must specify whole_dur so apad doesn't produce infinite audio.
-    let total_dur: f64 = source_segments
-        .iter()
-        .map(AudioSegment::timeline_duration_sec)
-        .sum();
     filter_parts.push(format!("[aout_raw]apad=whole_dur={:.3}[aout]", total_dur));
 
     log::info!(
@@ -504,6 +576,8 @@ pub fn build_audio_input_args(request: &AudioInputBuildRequest) -> (Vec<String>,
                 input_index: next_input_index,
                 volume: request.system_volume,
                 source: AudioInputSource::SourceTrack,
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
             });
             next_input_index += 1;
         }
@@ -514,6 +588,8 @@ pub fn build_audio_input_args(request: &AudioInputBuildRequest) -> (Vec<String>,
                 input_index: next_input_index,
                 volume: request.system_volume,
                 source: AudioInputSource::SourceTrack,
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
             });
             next_input_index += 1;
         }
@@ -527,6 +603,8 @@ pub fn build_audio_input_args(request: &AudioInputBuildRequest) -> (Vec<String>,
                 input_index: next_input_index,
                 volume: request.microphone_volume,
                 source: AudioInputSource::SourceTrack,
+                fade_in_secs: 0.0,
+                fade_out_secs: 0.0,
             });
             next_input_index += 1;
         }
@@ -552,7 +630,28 @@ pub fn build_audio_input_args(request: &AudioInputBuildRequest) -> (Vec<String>,
             input_index: next_input_index,
             volume: request.system_volume,
             source: AudioInputSource::TimelineWindows(request.typewriter_windows.clone()),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
         });
+        next_input_index += 1;
+    }
+
+    for track in &request.timeline_tracks {
+        if track.path.is_empty() || track.windows.is_empty() || track.volume <= 0.0 {
+            continue;
+        }
+        if track.loop_input {
+            args.extend(["-stream_loop".to_string(), "-1".to_string()]);
+        }
+        args.extend(["-i".to_string(), track.path.clone()]);
+        audio_inputs.push(AudioInput {
+            input_index: next_input_index,
+            volume: track.volume,
+            source: AudioInputSource::TimelineWindows(track.windows.clone()),
+            fade_in_secs: track.fade_in_secs,
+            fade_out_secs: track.fade_out_secs,
+        });
+        next_input_index += 1;
     }
 
     (args, audio_inputs)
@@ -587,6 +686,47 @@ pub struct EncoderArgsBuildRequest {
     pub mp4_encoder_config: Option<EncoderConfig>,
     pub audio_input_request: AudioInputBuildRequest,
     pub source_audio_segments: Vec<AudioSegment>,
+}
+
+/// Request payload for adding mixed audio to an already-encoded video stream.
+#[derive(Debug, Clone)]
+pub struct VideoCopyAudioMuxArgsBuildRequest {
+    pub video_input_path: String,
+    pub output_path: String,
+    pub audio_input_request: AudioInputBuildRequest,
+    pub source_audio_segments: Vec<AudioSegment>,
+}
+
+/// Build FFmpeg args that copy video bit-for-bit while encoding the shared audio mix.
+/// Returns `None` when the project has no audible audio inputs.
+pub fn build_video_copy_audio_mux_args(
+    request: &VideoCopyAudioMuxArgsBuildRequest,
+) -> Result<Option<Vec<String>>, String> {
+    let (audio_input_args, audio_inputs) = build_audio_input_args(&request.audio_input_request);
+    let Some(audio_filter) = build_audio_filter(&audio_inputs, &request.source_audio_segments)
+    else {
+        return Ok(None);
+    };
+
+    let mut args = vec![
+        "-y".to_string(),
+        "-i".to_string(),
+        request.video_input_path.clone(),
+    ];
+    args.extend(audio_input_args);
+    args.extend(["-c:v".to_string(), "copy".to_string()]);
+    args.extend(build_filtered_audio_output_args(
+        &audio_filter,
+        "aac",
+        "192k",
+    ));
+    args.extend([
+        "-movflags".to_string(),
+        "+faststart".to_string(),
+        "-shortest".to_string(),
+        request.output_path.clone(),
+    ]);
+    Ok(Some(args))
 }
 
 /// Build complete FFmpeg args for export encode.
@@ -818,6 +958,8 @@ mod tests {
             input_index: 1,
             volume: 0.8,
             source: AudioInputSource::SourceTrack,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
         }];
         let segments = vec![AudioSegment {
             start_sec: 1.0,
@@ -838,6 +980,8 @@ mod tests {
             input_index: 1,
             volume: 1.0,
             source: AudioInputSource::SourceTrack,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
         }];
         let segments = vec![AudioSegment {
             start_sec: 0.0,
@@ -857,6 +1001,8 @@ mod tests {
             input_index: 1,
             volume: 1.0,
             source: AudioInputSource::SourceTrack,
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
         }];
         let segments = vec![
             AudioSegment {
@@ -896,6 +1042,8 @@ mod tests {
                     speed: 1.0,
                 },
             ]),
+            fade_in_secs: 0.0,
+            fade_out_secs: 0.0,
         }];
         let segments = vec![AudioSegment {
             start_sec: 0.0,
@@ -925,6 +1073,7 @@ mod tests {
             microphone_muted: false,
             system_volume: 0.8,
             microphone_volume: 0.5,
+            timeline_tracks: Vec::new(),
         };
 
         let (args, inputs) = build_audio_input_args(&req);
@@ -952,6 +1101,7 @@ mod tests {
             microphone_muted: false,
             system_volume: 1.0,
             microphone_volume: 1.0,
+            timeline_tracks: Vec::new(),
         };
 
         let (args, inputs) = build_audio_input_args(&req);
@@ -1004,6 +1154,7 @@ mod tests {
                 microphone_muted: false,
                 system_volume: 1.0,
                 microphone_volume: 1.0,
+                timeline_tracks: Vec::new(),
             },
             source_audio_segments: vec![AudioSegment {
                 start_sec: 0.0,
@@ -1034,6 +1185,7 @@ mod tests {
             microphone_muted: false,
             system_volume: 0.8,
             microphone_volume: 1.0,
+            timeline_tracks: Vec::new(),
         };
 
         let (args, inputs) = build_audio_input_args(&req);
@@ -1042,5 +1194,139 @@ mod tests {
         assert_eq!(inputs[0].input_index, 1);
         assert_eq!(inputs[0].volume, 0.8);
         assert!(matches!(inputs[0].source, AudioInputSource::SourceTrack));
+    }
+
+    #[test]
+    fn builds_extensible_timeline_audio_inputs_after_existing_tracks() {
+        let req = AudioInputBuildRequest {
+            start_input_index: 1,
+            system_audio_path: Some("system.wav".to_string()),
+            system_volume: 1.0,
+            timeline_tracks: vec![TimelineAudioTrackInput {
+                path: "music.wav".to_string(),
+                volume: 0.4,
+                windows: vec![AudioSegment {
+                    start_sec: 0.0,
+                    end_sec: 8.0,
+                    speed: 1.0,
+                }],
+                loop_input: true,
+                fade_in_secs: 0.5,
+                fade_out_secs: 1.0,
+            }],
+            ..AudioInputBuildRequest::default()
+        };
+
+        let (args, inputs) = build_audio_input_args(&req);
+
+        assert_eq!(inputs.len(), 2);
+        assert_eq!(inputs[0].input_index, 1);
+        assert_eq!(inputs[1].input_index, 2);
+        assert_eq!(inputs[1].fade_in_secs, 0.5);
+        assert_eq!(inputs[1].fade_out_secs, 1.0);
+        assert!(args.windows(2).any(|pair| pair == ["-stream_loop", "-1"]));
+        assert!(args.contains(&"music.wav".to_string()));
+    }
+
+    #[test]
+    fn applies_timeline_track_fades_to_shared_audio_filter() {
+        let inputs = vec![AudioInput {
+            input_index: 1,
+            volume: 0.4,
+            source: AudioInputSource::TimelineWindows(vec![AudioSegment {
+                start_sec: 0.0,
+                end_sec: 8.0,
+                speed: 1.0,
+            }]),
+            fade_in_secs: 0.5,
+            fade_out_secs: 1.25,
+        }];
+        let source_segments = vec![AudioSegment {
+            start_sec: 0.0,
+            end_sec: 8.0,
+            speed: 1.0,
+        }];
+
+        let filter = build_audio_filter(&inputs, &source_segments).expect("audio filter");
+
+        assert!(filter.contains("volume=0.40,afade=t=in:st=0.000:d=0.500"));
+        assert!(filter.contains("afade=t=out:st=6.750:d=1.250"));
+    }
+
+    #[test]
+    fn places_future_voice_over_fades_at_the_clip_window() {
+        let inputs = vec![AudioInput {
+            input_index: 1,
+            volume: 1.0,
+            source: AudioInputSource::TimelineWindows(vec![AudioSegment {
+                start_sec: 5.0,
+                end_sec: 9.0,
+                speed: 1.0,
+            }]),
+            fade_in_secs: 0.25,
+            fade_out_secs: 0.5,
+        }];
+        let source_segments = vec![AudioSegment {
+            start_sec: 0.0,
+            end_sec: 12.0,
+            speed: 1.0,
+        }];
+
+        let filter = build_audio_filter(&inputs, &source_segments).expect("voice-over filter");
+
+        assert!(filter.contains("afade=t=in:st=5.000:d=0.250"));
+        assert!(filter.contains("afade=t=out:st=8.500:d=0.500"));
+    }
+
+    #[test]
+    fn builds_native_video_stream_copy_audio_mux_args() {
+        let request = VideoCopyAudioMuxArgsBuildRequest {
+            video_input_path: "native-video.mp4".to_string(),
+            output_path: "final.mp4".to_string(),
+            audio_input_request: AudioInputBuildRequest {
+                start_input_index: 1,
+                microphone_audio_path: Some("voice-over.wav".to_string()),
+                microphone_volume: 0.9,
+                ..AudioInputBuildRequest::default()
+            },
+            source_audio_segments: vec![AudioSegment {
+                start_sec: 0.0,
+                end_sec: 4.0,
+                speed: 1.0,
+            }],
+        };
+
+        let args = build_video_copy_audio_mux_args(&request)
+            .expect("mux args")
+            .expect("audible mix");
+
+        assert!(args.windows(2).any(|pair| pair == ["-c:v", "copy"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "0:v"]));
+        assert!(args.windows(2).any(|pair| pair == ["-map", "[aout]"]));
+        assert!(args.contains(&"voice-over.wav".to_string()));
+        assert!(!args.contains(&"h264_nvenc".to_string()));
+        assert!(!args.contains(&"libx264".to_string()));
+        assert_eq!(args.last().map(String::as_str), Some("final.mp4"));
+    }
+
+    #[test]
+    fn skips_native_audio_mux_for_silent_projects() {
+        let request = VideoCopyAudioMuxArgsBuildRequest {
+            video_input_path: "native-video.mp4".to_string(),
+            output_path: "final.mp4".to_string(),
+            audio_input_request: AudioInputBuildRequest {
+                start_input_index: 1,
+                ..AudioInputBuildRequest::default()
+            },
+            source_audio_segments: vec![AudioSegment {
+                start_sec: 0.0,
+                end_sec: 4.0,
+                speed: 1.0,
+            }],
+        };
+
+        assert!(build_video_copy_audio_mux_args(&request)
+            .expect("mux planning")
+            .is_none());
     }
 }
