@@ -23,18 +23,9 @@ pub use app::TrayState;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    // Initialize env_logger for Rust log::info!/log::debug! output
-    // Only in debug builds to avoid spamming production
-    #[cfg(debug_assertions)]
-    {
-        // Filter out noisy GPU/graphics logs while keeping app logs at info level
-        env_logger::Builder::from_env(
-            env_logger::Env::default()
-                .default_filter_or("info,wgpu_hal=warn,wgpu_core=warn,naga=warn"),
-        )
-        .format_timestamp_millis()
-        .init();
-    }
+    // Install one backend logger for console output and persistent diagnostics.
+    // File output begins when Tauri setup resolves and opens the app log path.
+    commands::logging::init_backend_logger();
 
     // WebView2 GPU flags disabled - was causing capture artifacts
     // #[cfg(target_os = "windows")]

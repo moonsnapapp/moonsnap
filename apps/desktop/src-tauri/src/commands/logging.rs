@@ -9,7 +9,7 @@ use parking_lot::Mutex;
 use serde::Serialize;
 use std::env;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use tauri::{command, AppHandle, Manager};
 
@@ -24,6 +24,73 @@ lazy_static::lazy_static! {
     static ref LOG_FILE: Mutex<Option<File>> = Mutex::new(None);
     /// Log directory path
     static ref LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+}
+
+struct PersistentLogWriter;
+
+fn write_bytes_to_log_file(file_slot: &Mutex<Option<File>>, bytes: &[u8]) -> io::Result<()> {
+    let mut log_file = file_slot.lock();
+    if let Some(file) = log_file.as_mut() {
+        file.write_all(bytes)?;
+        file.flush()?;
+    }
+    Ok(())
+}
+
+impl Write for PersistentLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        #[cfg(debug_assertions)]
+        {
+            let mut stderr = io::stderr().lock();
+            stderr.write_all(bytes)?;
+            stderr.flush()?;
+        }
+
+        write_bytes_to_log_file(&LOG_FILE, bytes)?;
+        check_rotation();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(debug_assertions)]
+        io::stderr().lock().flush()?;
+
+        let mut log_file = LOG_FILE.lock();
+        if let Some(file) = log_file.as_mut() {
+            file.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// Install the process-wide Rust logger before Tauri setup.
+///
+/// Backend records are printed in debug builds and begin flowing to the
+/// persistent app log as soon as `init_logging` opens the daily file.
+pub fn init_backend_logger() {
+    let default_filter = if cfg!(debug_assertions) {
+        "info,wgpu_hal=warn,wgpu_core=warn,naga=warn"
+    } else {
+        "warn,moonsnap_lib=info,moonsnap_export=info,moonsnap_media=info,moonsnap_render=info"
+    };
+    let mut builder =
+        env_logger::Builder::from_env(env_logger::Env::default().default_filter_or(default_filter));
+    builder
+        .target(env_logger::Target::Pipe(Box::new(PersistentLogWriter)))
+        .format(|buffer, record| {
+            writeln!(
+                buffer,
+                "[{}] [{}] [{}] {}",
+                Local::now().format("%Y-%m-%d %H:%M:%S%.3f"),
+                record.level(),
+                record.target(),
+                record.args()
+            )
+        });
+
+    if let Err(error) = builder.try_init() {
+        eprintln!("Failed to initialize backend logger: {error}");
+    }
 }
 
 /// Log levels matching frontend
@@ -406,4 +473,32 @@ pub fn get_recent_logs(app: AppHandle, lines: Option<usize>) -> MoonSnapResult<S
     let recent: Vec<&str> = content.lines().rev().take(max_lines).collect();
 
     Ok(recent.into_iter().rev().collect::<Vec<_>>().join("\n"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backend_log_bytes_are_appended_to_an_initialized_file_sink() {
+        let temporary = tempfile::NamedTempFile::new().expect("create temporary log");
+        let file = OpenOptions::new()
+            .append(true)
+            .open(temporary.path())
+            .expect("open temporary log sink");
+        let file_slot = Mutex::new(Some(file));
+
+        write_bytes_to_log_file(&file_slot, b"[INFO] exporter timing\n")
+            .expect("write backend log bytes");
+
+        let content = fs::read_to_string(temporary.path()).expect("read temporary log");
+        assert_eq!(content, "[INFO] exporter timing\n");
+    }
+
+    #[test]
+    fn backend_log_bytes_are_safe_before_the_file_sink_is_initialized() {
+        let file_slot = Mutex::new(None);
+
+        assert!(write_bytes_to_log_file(&file_slot, b"early startup log\n").is_ok());
+    }
 }
