@@ -1,5 +1,7 @@
 //! Frame timing aggregation helpers for export loops.
 
+use std::time::Instant;
+
 /// Averaged frame timing summary (milliseconds).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameTimingAverages {
@@ -9,7 +11,10 @@ pub struct FrameTimingAverages {
     pub cpu_ms: f64,
     pub readback_ms: f64,
     pub encode_ms: f64,
+    /// Sum of explicitly measured stages per frame.
     pub total_ms: f64,
+    /// Direct wall-clock duration per frame, including scheduler and logging overhead.
+    pub wall_ms: f64,
 }
 
 /// Rolling accumulator for export frame-stage timing.
@@ -22,6 +27,7 @@ pub struct FrameTimingAccumulator {
     readback_us: u64,
     encode_us: u64,
     frame_count: u32,
+    window_start: Instant,
 }
 
 impl FrameTimingAccumulator {
@@ -34,6 +40,7 @@ impl FrameTimingAccumulator {
             readback_us: 0,
             encode_us: 0,
             frame_count: 0,
+            window_start: Instant::now(),
         }
     }
 
@@ -74,6 +81,7 @@ impl FrameTimingAccumulator {
             (self.decode_us + self.gpu_us + self.cpu_us + self.readback_us + self.encode_us) as f64
                 / n
                 / 1000.0;
+        let wall_ms = self.window_start.elapsed().as_secs_f64() * 1000.0 / n;
 
         let summary = FrameTimingAverages {
             frame_count: self.frame_count,
@@ -83,6 +91,7 @@ impl FrameTimingAccumulator {
             readback_ms,
             encode_ms,
             total_ms,
+            wall_ms,
         };
 
         self.decode_us = 0;
@@ -91,6 +100,7 @@ impl FrameTimingAccumulator {
         self.readback_us = 0;
         self.encode_us = 0;
         self.frame_count = 0;
+        self.window_start = Instant::now();
 
         Some(summary)
     }
@@ -116,6 +126,7 @@ mod tests {
         assert!((summary.decode_ms - 4.0).abs() < 0.0001);
         assert!((summary.gpu_ms - 6.0).abs() < 0.0001);
         assert!((summary.total_ms - 10.0).abs() < 0.0001);
+        assert!(summary.wall_ms >= 0.0);
     }
 
     #[test]

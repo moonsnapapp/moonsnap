@@ -297,11 +297,16 @@ const EXPORT_TIMING_TOTAL_WARN_FACTOR: f64 = 1.10;
 fn log_export_timing_window(summary: FrameTimingAverages, fps: u32) {
     let safe_fps = fps.max(1);
     let frame_budget_ms = 1000.0 / safe_fps as f64;
+    let effective_fps = 1000.0 / summary.wall_ms.max(0.001);
+    let realtime_factor = frame_budget_ms / summary.wall_ms.max(0.001);
+    let unaccounted_ms = (summary.wall_ms - summary.total_ms).max(0.0);
 
     log::info!(
-        "[EXPORT_TIMING] window_frames={} fps={} frame_budget_ms={:.2} decode_ms={:.2} cpu_prepare_ms={:.2} gpu_compose_ms={:.2} readback_ms={:.2} encode_ms={:.2} total_ms={:.2}",
+        "[EXPORT_TIMING] window_frames={} target_fps={} effective_fps={:.1} realtime_x={:.2} frame_budget_ms={:.2} decode_ms={:.2} cpu_prepare_ms={:.2} gpu_compose_ms={:.2} readback_ms={:.2} encode_ms={:.2} stage_total_ms={:.2} wall_ms={:.2} unaccounted_ms={:.2}",
         summary.frame_count,
         safe_fps,
+        effective_fps,
+        realtime_factor,
         frame_budget_ms,
         summary.decode_ms,
         summary.cpu_ms,
@@ -309,13 +314,15 @@ fn log_export_timing_window(summary: FrameTimingAverages, fps: u32) {
         summary.readback_ms,
         summary.encode_ms,
         summary.total_ms,
+        summary.wall_ms,
+        unaccounted_ms,
     );
 
     let total_warn_threshold_ms = frame_budget_ms * EXPORT_TIMING_TOTAL_WARN_FACTOR;
-    if summary.total_ms > total_warn_threshold_ms {
+    if summary.wall_ms > total_warn_threshold_ms {
         log::warn!(
-            "[EXPORT_TIMING_SLOW] stage=total avg_ms={:.2} budget_ms={:.2} threshold_ms={:.2} window_frames={}",
-            summary.total_ms,
+            "[EXPORT_TIMING_SLOW] stage=wall avg_ms={:.2} budget_ms={:.2} threshold_ms={:.2} window_frames={}",
+            summary.wall_ms,
             frame_budget_ms,
             total_warn_threshold_ms,
             summary.frame_count
