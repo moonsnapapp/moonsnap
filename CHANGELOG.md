@@ -2,6 +2,26 @@
 
 All notable changes to MoonSnap are documented in this file.
 
+## [0.5.33] - 2026-08-14
+
+### Added
+- Capture library folders now organize recordings and screenshots with drag-and-drop filing.
+- Recording controls and workspace views now support dedicated keyboard shortcuts.
+- The video editor timeline now has a dedicated in/out range track and refined editing controls.
+
+### Changed
+- Desktop controls, toolbars, and panels now use smoother motion transitions and more consistent inset styling.
+- Capture and editor interactions are more responsive during frequent state updates.
+
+### Fixed
+- Video exports now reject and retry truncated output, keep audio synchronized across speed changes, fall back safely when hardware encoding fails, and use consistent SDR color metadata.
+- Video export cancellation and progress now stay attached to the correct export job.
+- Editor projects now save reliably before switching views and use safer on-disk updates to prevent damaged project files.
+- Recording-control shortcuts now work from focused recording windows.
+- Interrupted timeline drags no longer leave clips or handles in a stuck state.
+- Crop editing no longer exposes unrelated capture navigation controls.
+- Library thumbnails preserve their original aspect ratios.
+
 ## [0.5.32] - 2026-06-15
 
 ### Fixed
