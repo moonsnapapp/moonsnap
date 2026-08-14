@@ -111,6 +111,12 @@ pub fn nv12_frame_size(width: u32, height: u32) -> usize {
         / 2
 }
 
+/// Identifies the exact GPU submission that produced one staging-buffer frame.
+#[derive(Debug)]
+pub struct Nv12ReadbackTicket {
+    submission_index: wgpu::SubmissionIndex,
+}
+
 /// Converts a fixed RGBA compositor target into a reusable packed NV12 buffer.
 pub struct RgbaToNv12Converter {
     device: Arc<Device>,
@@ -236,7 +242,7 @@ impl RgbaToNv12Converter {
     }
 
     /// Submit conversion and copy without waiting for GPU completion.
-    pub fn submit_readback(&self, staging_buffer: &wgpu::Buffer) {
+    pub fn submit_readback(&self, staging_buffer: &wgpu::Buffer) -> Nv12ReadbackTicket {
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -260,11 +266,17 @@ impl RgbaToNv12Converter {
             0,
             self.padded_buffer_size,
         );
-        self.queue.submit(Some(encoder.finish()));
+        Nv12ReadbackTicket {
+            submission_index: self.queue.submit(Some(encoder.finish())),
+        }
     }
 
     /// Complete a submitted readback into a recyclable compact NV12 vector.
-    pub async fn map_readback(&self, staging_buffer: &wgpu::Buffer) -> Result<(), String> {
+    pub async fn map_readback(
+        &self,
+        staging_buffer: &wgpu::Buffer,
+        ticket: Nv12ReadbackTicket,
+    ) -> Result<(), String> {
         let slice = staging_buffer.slice(..);
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -274,7 +286,12 @@ impl RgbaToNv12Converter {
         let map_result = match rx.try_recv() {
             Ok(result) => result,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
-                let _ = self.device.poll(wgpu::PollType::Wait);
+                // Wait only for the copy that produced this buffer. A generic
+                // `Wait` would also stall on newer frames already in the GPU
+                // queue, reducing the benefit of triple buffering.
+                let _ = self
+                    .device
+                    .poll(wgpu::PollType::wait_for(ticket.submission_index));
                 rx.await
                     .map_err(|error| format!("NV12 staging map callback closed: {error}"))?
             },
@@ -289,9 +306,10 @@ impl RgbaToNv12Converter {
     pub async fn complete_readback_into(
         &self,
         staging_buffer: &wgpu::Buffer,
+        ticket: Nv12ReadbackTicket,
         mut output: Vec<u8>,
     ) -> Vec<u8> {
-        if let Err(error) = self.map_readback(staging_buffer).await {
+        if let Err(error) = self.map_readback(staging_buffer, ticket).await {
             log::error!("{error}");
             output.clear();
             return output;

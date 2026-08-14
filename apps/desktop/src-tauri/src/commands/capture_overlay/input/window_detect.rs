@@ -374,12 +374,16 @@ fn get_window_frame_bounds(hwnd: HWND) -> Option<Rect> {
     }
 }
 
-/// Inset visible frame bounds to remove the thin browser/window border.
+/// Inset visible frame bounds to remove the thin browser/window border on every edge.
 fn inset_window_bounds(frame_bounds: Rect, hwnd: HWND) -> Rect {
     let border = crate::commands::win_utils::get_visible_border_thickness(hwnd);
+    inset_window_bounds_by(frame_bounds, border)
+}
+
+fn inset_window_bounds_by(frame_bounds: Rect, border: i32) -> Rect {
     Rect::new(
         frame_bounds.left + border,
-        frame_bounds.top,
+        frame_bounds.top + border,
         frame_bounds.right - border,
         frame_bounds.bottom - border,
     )
@@ -471,5 +475,15 @@ mod tests {
             inset_frame_bounds,
             content_bounds
         ));
+    }
+
+    #[test]
+    fn smart_area_window_bounds_trim_every_visible_frame_edge() {
+        let frame_bounds = Rect::new(100, 200, 500, 700);
+
+        assert_eq!(
+            inset_window_bounds_by(frame_bounds, 2),
+            Rect::new(102, 202, 498, 698)
+        );
     }
 }

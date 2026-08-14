@@ -82,6 +82,7 @@ fn get_visible_border_thickness(hwnd: HWND) -> i32 {
 fn inset_visible_frame_bounds(mut rect: RECT, border: i32) -> Option<PhysicalBounds> {
     if border > 0 {
         rect.left += border;
+        rect.top += border;
         rect.right -= border;
         rect.bottom -= border;
     }
@@ -476,7 +477,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn inset_visible_frame_bounds_trims_side_and_bottom_borders() {
+    fn inset_visible_frame_bounds_trims_all_visible_borders() {
         let rect = RECT {
             left: 100,
             top: 200,
@@ -487,9 +488,9 @@ mod tests {
         let bounds = inset_visible_frame_bounds(rect, 2).expect("bounds should remain valid");
 
         assert_eq!(bounds.position().x(), 102.0);
-        assert_eq!(bounds.position().y(), 200.0);
+        assert_eq!(bounds.position().y(), 202.0);
         assert_eq!(bounds.size().width(), 396.0);
-        assert_eq!(bounds.size().height(), 498.0);
+        assert_eq!(bounds.size().height(), 496.0);
     }
 
     #[test]

@@ -6,6 +6,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use wgpu::{Device, Queue, TextureFormat};
 
+fn preferred_renderer_backends() -> wgpu::Backends {
+    #[cfg(target_os = "windows")]
+    {
+        wgpu::Backends::DX12
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        wgpu::Backends::PRIMARY
+    }
+}
+
 /// GPU renderer managing wgpu resources.
 pub struct Renderer {
     /// wgpu device.
@@ -14,6 +25,8 @@ pub struct Renderer {
     queue: Arc<Queue>,
     /// Output texture format.
     format: TextureFormat,
+    /// Backend selected for this device.
+    backend: wgpu::Backend,
     /// Flag set when the GPU device is lost (e.g. after alt-tab or driver reset).
     device_lost: Arc<AtomicBool>,
 }
@@ -21,23 +34,49 @@ pub struct Renderer {
 impl Renderer {
     /// Create a new renderer with GPU initialization.
     pub async fn new() -> Result<Self, String> {
-        // Create wgpu instance
-        let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
-            backends: wgpu::Backends::all(),
+        // DX12 is required for the native Windows shared-surface path. Keep a
+        // broad fallback so unsupported/remote systems can still export.
+        let preferred_backends = preferred_renderer_backends();
+        let mut instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+            backends: preferred_backends,
             ..Default::default()
         });
 
         // Request adapter (prefer high-performance GPU)
-        let adapter = instance
-            .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
-                compatible_surface: None,
-                force_fallback_adapter: false,
-            })
-            .await
-            .map_err(|e| format!("Failed to find GPU adapter: {}", e))?;
+        let adapter_options = wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+        };
+        let adapter = match instance.request_adapter(&adapter_options).await {
+            Ok(adapter) => adapter,
+            Err(preferred_error) => {
+                log::warn!(
+                    "Preferred wgpu backends {preferred_backends:?} unavailable: {preferred_error}; retrying all backends"
+                );
+                instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+                    backends: wgpu::Backends::all(),
+                    ..Default::default()
+                });
+                instance
+                    .request_adapter(&adapter_options)
+                    .await
+                    .map_err(|fallback_error| {
+                        format!(
+                            "Failed to find GPU adapter (preferred: {preferred_error}; fallback: {fallback_error})"
+                        )
+                    })?
+            },
+        };
 
-        log::info!("Using GPU adapter: {:?}", adapter.get_info().name);
+        let adapter_info = adapter.get_info();
+        log::info!(
+            "Using GPU adapter: name={:?}, backend={:?}, device_type={:?}, driver={:?}",
+            adapter_info.name,
+            adapter_info.backend,
+            adapter_info.device_type,
+            adapter_info.driver,
+        );
 
         // Request device and queue
         let (device, queue) = adapter
@@ -62,6 +101,7 @@ impl Renderer {
             device: Arc::new(device),
             queue: Arc::new(queue),
             format: TextureFormat::Rgba8UnormSrgb,
+            backend: adapter_info.backend,
             device_lost,
         })
     }
@@ -79,6 +119,11 @@ impl Renderer {
     /// Get the output texture format.
     pub fn format(&self) -> TextureFormat {
         self.format
+    }
+
+    /// Backend selected for rendering and export interop decisions.
+    pub fn backend(&self) -> wgpu::Backend {
+        self.backend
     }
 
     /// Check if the GPU device has been lost.

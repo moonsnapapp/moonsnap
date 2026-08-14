@@ -7,8 +7,12 @@
 //! 4. Pipe compact NV12 frames to FFmpeg for encoding only
 
 mod ffmpeg;
+#[cfg(target_os = "windows")]
+mod native_encoder;
 mod pipeline;
 
+#[cfg(target_os = "windows")]
+use native_encoder::{export_bitrate, native_export_compatibility, NativeSurfaceEncoder};
 use pipeline::{spawn_decode_task, spawn_mapped_nv12_encode_task, MappedNv12Frame};
 
 #[cfg(test)]
@@ -70,7 +74,7 @@ use moonsnap_domain::video_project::{
 };
 use moonsnap_render::nv12_converter::{CropRect, Nv12Converter};
 use moonsnap_render::rgba_to_nv12::{
-    nv12_frame_size, nv12_padded_bytes_per_row, RgbaToNv12Converter,
+    nv12_frame_size, nv12_padded_bytes_per_row, Nv12ReadbackTicket, RgbaToNv12Converter,
 };
 use moonsnap_render::scene::SceneInterpolator;
 use moonsnap_render::types::{BackgroundStyle, PixelFormat, TextOverlayQuad};
@@ -86,6 +90,7 @@ use ffmpeg::{probe_and_validate_encoded_output, start_ffmpeg_encoder};
 
 const EXPORT_OUTPUT_VALIDATION_ERROR_PREFIX: &str = "Export output validation failed: ";
 const EXPORT_ENCODER_FAILURE_PREFIX: &str = "FFmpeg encoding failed";
+const NATIVE_ENCODER_FAILURE_PREFIX: &str = "Native Media Foundation encoding failed";
 
 fn emit_job_progress(
     app: &AppHandle,
@@ -250,8 +255,11 @@ struct CursorLayoutCtx<'a> {
 struct ExportRenderLoopContext<'a> {
     loop_state: ExportLoopState<Result<usize, String>>,
     compositor: &'a mut Compositor,
-    recycled_staging_rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    recycled_staging_rx: Option<tokio::sync::mpsc::UnboundedReceiver<usize>>,
     staging_in_encoder: [bool; 3],
+    readback_tickets: [Option<Nv12ReadbackTicket>; 3],
+    #[cfg(target_os = "windows")]
+    native_encoder: Option<NativeSurfaceEncoder>,
 }
 
 fn build_annotation_overlay_segments(segments: &[AnnotationSegment]) -> Vec<TextSegment> {
@@ -394,6 +402,46 @@ async fn send_mapped_nv12_frame(
     Ok(())
 }
 
+async fn finalize_ffmpeg_export<T>(
+    decode_rx: tokio::sync::mpsc::Receiver<T>,
+    decode_handle: tokio::task::JoinHandle<Result<(), String>>,
+    encode_handle: Option<tokio::task::JoinHandle<Result<(), String>>>,
+    ffmpeg: Option<&mut std::process::Child>,
+    output_path: &Path,
+) -> Result<u64, String> {
+    let encode_handle =
+        encode_handle.ok_or_else(|| "FFmpeg encode task is unavailable".to_string())?;
+    let ffmpeg = ffmpeg.ok_or_else(|| "FFmpeg process is unavailable".to_string())?;
+    let completed_summary = match finalize_completed_export_with_decode_shutdown(
+        decode_rx,
+        decode_handle,
+        encode_handle,
+        ffmpeg,
+        output_path,
+        20,
+    )
+    .await
+    {
+        Ok(summary) => summary,
+        Err(EncoderFinalizeError::Wait(msg) | EncoderFinalizeError::Metadata(msg)) => {
+            return Err(msg);
+        },
+        Err(EncoderFinalizeError::EncodeFailure(failure)) => {
+            if let Some(tail) = failure.stderr_tail {
+                log::error!("[EXPORT] FFmpeg stderr (last 20 lines):\n{tail}");
+            }
+            return Err(format!(
+                "FFmpeg encoding failed with status: {:?}",
+                failure.status_code
+            ));
+        },
+    };
+    for warning in completed_summary.pipeline_warnings {
+        log::warn!("[EXPORT] {} task issue: {}", warning.stage, warning.message);
+    }
+    Ok(completed_summary.file_size_bytes)
+}
+
 pub async fn export_video_gpu(
     app: AppHandle,
     project: VideoProject,
@@ -425,6 +473,25 @@ pub async fn export_video_gpu(
                     0.0,
                     ExportStage::Preparing,
                     "Retrying after an incomplete render...",
+                );
+            },
+            Err(error)
+                if !retried
+                    && attempt_project.export.prefer_hardware_encoding == Some(true)
+                    && error.starts_with(NATIVE_ENCODER_FAILURE_PREFIX) =>
+            {
+                retried = true;
+                attempt_project.export.prefer_hardware_encoding = Some(false);
+                let _ = std::fs::remove_file(&output_path);
+                log::warn!(
+                    "[EXPORT] Native zero-copy encode failed; retrying with FFmpeg NV12: {error}"
+                );
+                emit_job_progress(
+                    &app,
+                    &job_id,
+                    0.0,
+                    ExportStage::Preparing,
+                    "Native encoding failed; retrying with FFmpeg...",
                 );
             },
             Err(error)
@@ -750,19 +817,6 @@ async fn export_video_gpu_once(
         "Starting encoder...",
     );
 
-    let encoder_input_format = RawVideoPixelFormat::Nv12;
-    // Start FFmpeg encoder (takes GPU-converted NV12 from stdin)
-    let mut ffmpeg = start_ffmpeg_encoder(
-        &project,
-        &output_path,
-        out_w,
-        out_h,
-        fps,
-        encoder_input_format,
-    )?;
-    let stdin = ffmpeg.stdin.take().ok_or("Failed to get FFmpeg stdin")?;
-
-    // Spawn encode task for pipeline parallelism
     let expected_frame_size = nv12_frame_size(out_w, out_h);
     let rgba_frame_size = (out_w as usize)
         .saturating_mul(out_h as usize)
@@ -773,8 +827,62 @@ async fn export_video_gpu_once(
         rgba_frame_size,
         (1.0 - expected_frame_size as f64 / rgba_frame_size.max(1) as f64) * 100.0,
     );
-    let (encode_tx, recycled_staging_rx, encode_handle) =
-        spawn_mapped_nv12_encode_task(stdin, out_w, out_h, nv12_padded_bytes_per_row(out_w));
+
+    #[cfg(target_os = "windows")]
+    let native_encoder = match native_export_compatibility(&project, renderer.backend()) {
+        Ok(()) => {
+            let bitrate = export_bitrate(out_w, out_h, fps, project.export.quality);
+            match NativeSurfaceEncoder::new(
+                renderer.device(),
+                renderer.queue(),
+                &output_path,
+                out_w,
+                out_h,
+                fps,
+                bitrate,
+            ) {
+                Ok(encoder) => {
+                    log::info!(
+                        "[EXPORT] Native zero-copy Media Foundation path active: D3D12 -> D3D11On12 ring -> H.264, bitrate={bitrate}"
+                    );
+                    Some(encoder)
+                },
+                Err(error) => {
+                    log::warn!(
+                        "[EXPORT] Native Media Foundation initialization failed; falling back to FFmpeg NV12: {error}"
+                    );
+                    None
+                },
+            }
+        },
+        Err(reason) => {
+            log::debug!("[EXPORT] Native Media Foundation path unavailable: {reason}");
+            None
+        },
+    };
+    #[cfg(target_os = "windows")]
+    let use_native_encoder = native_encoder.is_some();
+    #[cfg(not(target_os = "windows"))]
+    let use_native_encoder = false;
+
+    let encoder_input_format = RawVideoPixelFormat::Nv12;
+    let (mut ffmpeg, encode_tx, recycled_staging_rx, encode_handle) = if use_native_encoder {
+        (None, None, None, None)
+    } else {
+        // FFmpeg fallback takes GPU-converted NV12 from stdin.
+        let mut process = start_ffmpeg_encoder(
+            &project,
+            &output_path,
+            out_w,
+            out_h,
+            fps,
+            encoder_input_format,
+        )?;
+        let stdin = process.stdin.take().ok_or("Failed to get FFmpeg stdin")?;
+        let (tx, recycled_rx, handle) =
+            spawn_mapped_nv12_encode_task(stdin, out_w, out_h, nv12_padded_bytes_per_row(out_w));
+        (Some(process), Some(tx), Some(recycled_rx), Some(handle))
+    };
 
     // Create zoom interpolator
     let zoom_interpolator = ZoomInterpolator::new(&project.zoom);
@@ -926,6 +1034,9 @@ async fn export_video_gpu_once(
         compositor: &mut compositor,
         recycled_staging_rx,
         staging_in_encoder: [false; 3],
+        readback_tickets: std::array::from_fn(|_| None),
+        #[cfg(target_os = "windows")]
+        native_encoder,
     };
     let app_ref = &app;
     let project_ref = &project;
@@ -942,7 +1053,7 @@ async fn export_video_gpu_once(
     let prerendered_text_store_ref = &prerendered_text_store;
     let prerendered_annotation_store_ref = &prerendered_annotation_store;
     let cursor_ctx_ref = &cursor_ctx;
-    let encode_tx_ref = &encode_tx;
+    let encode_tx_ref = encode_tx.as_ref();
     let text_segments_ref = &project.text.segments;
     let annotation_overlay_segments_ref = &annotation_overlay_segments;
 
@@ -983,8 +1094,12 @@ async fn export_video_gpu_once(
         let prerendered_annotation_store = prerendered_annotation_store_ref;
         let cursor_ctx = cursor_ctx_ref;
         let encode_tx = encode_tx_ref;
-        let recycled_staging_rx = &mut ctx.recycled_staging_rx;
         let staging_in_encoder = &mut ctx.staging_in_encoder;
+        let readback_tickets = &mut ctx.readback_tickets;
+        #[cfg(target_os = "windows")]
+        let using_native_encoder = ctx.native_encoder.is_some();
+        #[cfg(not(target_os = "windows"))]
+        let using_native_encoder = false;
         loop_state
             .timing
             .add_decode_us(loop_state.t_decode_start.elapsed().as_micros() as u64);
@@ -995,16 +1110,25 @@ async fn export_video_gpu_once(
         // with zero fence wait. Runs BEFORE any new GPU submissions so poll(Wait)
         // doesn't block on freshly-enqueued work.
         let t_readback_start = std::time::Instant::now();
-        if loop_state
-            .promote_oldest_readback_to_pending_frame(|staging_buf_idx| {
-                async move {
-                    rgba_to_nv12
-                        .map_readback(&staging_buffers[staging_buf_idx])
-                        .await
-                        .map(|()| staging_buf_idx)
-                }
-            })
-            .await
+        if !using_native_encoder
+            && loop_state
+                .promote_oldest_readback_to_pending_frame(|staging_buf_idx| {
+                    let ticket = readback_tickets[staging_buf_idx]
+                        .take()
+                        .ok_or_else(|| {
+                            format!("Missing NV12 readback ticket for buffer {staging_buf_idx}")
+                        });
+                    async move {
+                        match ticket {
+                            Ok(ticket) => rgba_to_nv12
+                                .map_readback(&staging_buffers[staging_buf_idx], ticket)
+                                .await
+                                .map(|()| staging_buf_idx),
+                            Err(error) => Err(error),
+                        }
+                    }
+                })
+                .await
         {
             loop_state
                 .timing
@@ -1040,8 +1164,10 @@ async fn export_video_gpu_once(
             if let Some(prev) = loop_state.pending_frame.take() {
                 let t_encode_start = std::time::Instant::now();
                 let sent_count = prev.output_frame_idx + 1;
-                send_mapped_nv12_frame(prev, staging_buffers, encode_tx, staging_in_encoder)
-                    .await?;
+                let encode_tx = encode_tx.ok_or_else(|| {
+                    "FFmpeg encode channel missing while draining a pending frame".to_string()
+                })?;
+                send_mapped_nv12_frame(prev, staging_buffers, encode_tx, staging_in_encoder).await?;
                 loop_state
                     .timing
                     .add_encode_us(t_encode_start.elapsed().as_micros() as u64);
@@ -1339,8 +1465,30 @@ async fn export_video_gpu_once(
             compositor.render_cursor_overlay(output_texture, cursor_overlay);
         }
 
+        #[cfg(target_os = "windows")]
+        if let Some(native_encoder) = ctx.native_encoder.as_mut() {
+            native_encoder
+                .submit_frame(output_texture, loop_state.output_frame_count, fps)
+                .map_err(|error| format!("{NATIVE_ENCODER_FAILURE_PREFIX}: {error}"))?;
+            let sent_count = loop_state.output_frame_count + 1;
+            job_runner.on_frame_sent(sent_count, |progress| {
+                emit_job_progress(
+                    app,
+                    &job_id,
+                    progress.stage_progress,
+                    ExportStage::Encoding,
+                    &format!("Rendering: {}%", progress.percent),
+                );
+            });
+        }
+
+        if !using_native_encoder {
+
         // A staging buffer remains mapped until the encoder has written it.
         // Await reuse only when the three-frame ring actually catches up.
+        let recycled_staging_rx = ctx.recycled_staging_rx.as_mut().ok_or_else(|| {
+            "FFmpeg staging recycle channel is unavailable".to_string()
+        })?;
         wait_for_staging_buffer(
             loop_state.buf_idx,
             recycled_staging_rx,
@@ -1349,16 +1497,16 @@ async fn export_video_gpu_once(
         .await?;
 
         // Submit readback copy command (non-blocking — GPU will execute asynchronously)
-        rgba_to_nv12.submit_readback(&staging_buffers[loop_state.buf_idx]);
-
-        loop_state
-            .timing
-            .add_gpu_us(t_gpu_start.elapsed().as_micros() as u64);
+        let readback_ticket =
+            rgba_to_nv12.submit_readback(&staging_buffers[loop_state.buf_idx]);
+        readback_tickets[loop_state.buf_idx] = Some(readback_ticket);
 
         // Send frame N-2 to the encoder without copying its mapped bytes.
         if let Some(prev) = loop_state.pending_frame.take() {
             let t_encode_start = std::time::Instant::now();
             let sent_count = prev.output_frame_idx + 1;
+            let encode_tx = encode_tx
+                .ok_or_else(|| "FFmpeg encode channel is unavailable".to_string())?;
             send_mapped_nv12_frame(prev, staging_buffers, encode_tx, staging_in_encoder).await?;
             loop_state
                 .timing
@@ -1383,6 +1531,11 @@ async fn export_video_gpu_once(
             source_time_ms,
             zoom_state,
         );
+        }
+
+        loop_state
+            .timing
+            .add_gpu_us(t_gpu_start.elapsed().as_micros() as u64);
 
         loop_state.output_frame_count += 1;
         if let Some(summary) = loop_state.timing.finish_frame() {
@@ -1412,21 +1565,33 @@ async fn export_video_gpu_once(
     let ExportRenderLoopContext {
         loop_state,
         staging_in_encoder,
+        readback_tickets,
         ..
     } = &mut render_ctx;
-    if job_runner.should_drain_after_loop(is_export_cancelled(&job_id)) {
+    if !use_native_encoder && job_runner.should_drain_after_loop(is_export_cancelled(&job_id)) {
         let rgba_to_nv12_ref = &rgba_to_nv12;
         let staging_buffers_ref = &staging_buffers;
         let drain_work = loop_state
-            .collect_drain_frame_work(|staging_buf_idx| async move {
-                rgba_to_nv12_ref
-                    .map_readback(&staging_buffers_ref[staging_buf_idx])
-                    .await
-                    .map(|()| staging_buf_idx)
+            .collect_drain_frame_work(|staging_buf_idx| {
+                let ticket = readback_tickets[staging_buf_idx].take().ok_or_else(|| {
+                    format!("Missing NV12 readback ticket for buffer {staging_buf_idx}")
+                });
+                async move {
+                    match ticket {
+                        Ok(ticket) => rgba_to_nv12_ref
+                            .map_readback(&staging_buffers_ref[staging_buf_idx], ticket)
+                            .await
+                            .map(|()| staging_buf_idx),
+                        Err(error) => Err(error),
+                    }
+                }
             })
             .await;
         for pending in drain_work {
-            send_mapped_nv12_frame(pending, &staging_buffers, &encode_tx, staging_in_encoder)
+            let encode_tx = encode_tx
+                .as_ref()
+                .ok_or_else(|| "FFmpeg encode channel is unavailable during drain".to_string())?;
+            send_mapped_nv12_frame(pending, &staging_buffers, encode_tx, staging_in_encoder)
                 .await?;
         }
     }
@@ -1445,15 +1610,52 @@ async fn export_video_gpu_once(
     // Check if export was cancelled
     let was_cancelled = is_export_cancelled(&job_id);
 
+    #[cfg(target_os = "windows")]
+    let mut native_encoder = render_ctx.native_encoder.take();
+    drop(render_ctx);
+
     // Signal end of render loop and wait for encode to finish
     drop(encode_tx);
 
     if was_cancelled {
+        #[cfg(target_os = "windows")]
+        if let Some(encoder) = native_encoder.take() {
+            drop(decode_rx);
+            if let Err(error) = encoder.finish() {
+                log::warn!("[EXPORT] Native encoder issue during cancel: {error}");
+            }
+            match decode_handle.await {
+                Ok(Ok(())) => {},
+                Ok(Err(error)) => log::warn!("[EXPORT] Decode issue during cancel: {error}"),
+                Err(error) => log::warn!("[EXPORT] Decode task join issue during cancel: {error}"),
+            }
+            if let Err(error) = std::fs::remove_file(&output_path) {
+                if error.kind() != std::io::ErrorKind::NotFound {
+                    log::warn!(
+                        "[EXPORT] Failed to remove cancelled native output '{}': {error}",
+                        output_path.display()
+                    );
+                }
+            }
+            emit_job_progress(
+                &app,
+                &job_id,
+                0.0,
+                ExportStage::Complete,
+                "Export cancelled",
+            );
+            return Err("Export cancelled by user".to_string());
+        }
+
         // Wait for pipeline tasks to complete
         drop(decode_rx);
+        let encode_handle = encode_handle
+            .ok_or_else(|| "FFmpeg encode task is unavailable during cancel".to_string())?;
+        let ffmpeg = ffmpeg
+            .as_mut()
+            .ok_or_else(|| "FFmpeg process is unavailable during cancel".to_string())?;
         let cancelled_summary =
-            finalize_cancelled_export(decode_handle, encode_handle, &mut ffmpeg, &output_path)
-                .await;
+            finalize_cancelled_export(decode_handle, encode_handle, ffmpeg, &output_path).await;
         for warning in cancelled_summary.pipeline_warnings {
             log::warn!(
                 "[EXPORT] {} task issue during cancel: {}",
@@ -1485,33 +1687,39 @@ async fn export_video_gpu_once(
         "Finalizing...",
     );
 
-    let completed_summary = match finalize_completed_export_with_decode_shutdown(
+    #[cfg(target_os = "windows")]
+    let file_size_bytes = if let Some(encoder) = native_encoder.take() {
+        encoder
+            .finish()
+            .map_err(|error| format!("{NATIVE_ENCODER_FAILURE_PREFIX}: {error}"))?;
+        drop(decode_rx);
+        match decode_handle.await {
+            Ok(Ok(())) => {},
+            Ok(Err(error)) => log::warn!("[EXPORT] Decode task issue: {error}"),
+            Err(error) => log::warn!("[EXPORT] Decode task join issue: {error}"),
+        }
+        std::fs::metadata(&output_path)
+            .map_err(|error| format!("Failed to inspect native export output: {error}"))?
+            .len()
+    } else {
+        finalize_ffmpeg_export(
+            decode_rx,
+            decode_handle,
+            encode_handle,
+            ffmpeg.as_mut(),
+            &output_path,
+        )
+        .await?
+    };
+    #[cfg(not(target_os = "windows"))]
+    let file_size_bytes = finalize_ffmpeg_export(
         decode_rx,
         decode_handle,
         encode_handle,
-        &mut ffmpeg,
+        ffmpeg.as_mut(),
         &output_path,
-        20,
     )
-    .await
-    {
-        Ok(summary) => summary,
-        Err(EncoderFinalizeError::Wait(msg)) => return Err(msg),
-        Err(EncoderFinalizeError::Metadata(msg)) => return Err(msg),
-        Err(EncoderFinalizeError::EncodeFailure(failure)) => {
-            if let Some(tail) = failure.stderr_tail {
-                log::error!("[EXPORT] FFmpeg stderr (last 20 lines):\n{}", tail);
-            }
-            return Err(format!(
-                "FFmpeg encoding failed with status: {:?}",
-                failure.status_code
-            ));
-        },
-    };
-    for warning in completed_summary.pipeline_warnings {
-        log::warn!("[EXPORT] {} task issue: {}", warning.stage, warning.message);
-    }
-    let file_size_bytes = completed_summary.file_size_bytes;
+    .await?;
 
     let output_timing = match probe_and_validate_encoded_output(
         &output_path,

@@ -693,6 +693,7 @@ fn test_gpu_rgba_to_nv12_conversion_preserves_bt709_layout_and_range() {
             return;
         },
     };
+    eprintln!("[GPU] Export renderer backend: {:?}", renderer.backend());
     let mut compositor = crate::rendering::compositor::Compositor::new(&renderer);
     // Width 6 deliberately exercises removal of the GPU's 4-byte row padding.
     let out_w = 6;
@@ -722,9 +723,9 @@ fn test_gpu_rgba_to_nv12_conversion_preserves_bt709_layout_and_range() {
         )
         .expect("NV12 converter");
         let staging = converter.create_staging_buffer();
-        converter.submit_readback(&staging);
+        let ticket = converter.submit_readback(&staging);
         converter
-            .map_readback(&staging)
+            .map_readback(&staging, ticket)
             .await
             .expect("map NV12 readback");
         let slice = staging.slice(..);
