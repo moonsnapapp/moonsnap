@@ -747,16 +747,36 @@ async fn export_video_gpu_once(
     // frame. Segmented decode already bakes `fps={fps}` into its filter graph.
     let source_fps = project.sources.fps.max(1);
     let needs_fps_resample = fps != source_fps;
+    let normalize_odd_source_nv12 = use_nv12_decode && force_even_source_crop;
     let mut screen_decoder = StreamDecoder::new(screen_path, decode_start_ms, decode_end_ms)?;
+    if normalize_odd_source_nv12 {
+        screen_decoder = screen_decoder.with_output_dimensions(video_w, video_h);
+        log::info!(
+            "[EXPORT] Normalizing odd source during decode: {}x{} -> {}x{} NV12",
+            original_width,
+            original_height,
+            video_w,
+            video_h,
+        );
+    }
     if use_nv12_decode {
         screen_decoder = screen_decoder.with_pixel_format(PixelFormat::Nv12);
     }
     if let Some(plan) = &segmented_video_plan {
         screen_decoder.start_with_inputs(plan.input_args.clone(), Some(&plan.filter))?;
-    } else if needs_fps_resample {
-        screen_decoder.start_with_resample_fps(screen_path, fps)?;
     } else {
-        screen_decoder.start(screen_path)?;
+        let mut decode_filters = Vec::new();
+        if normalize_odd_source_nv12 {
+            decode_filters.push(format!("crop={video_w}:{video_h}:0:0"));
+        }
+        if needs_fps_resample {
+            decode_filters.push(format!("fps={}", fps.max(1)));
+        }
+        if decode_filters.is_empty() {
+            screen_decoder.start(screen_path)?;
+        } else {
+            screen_decoder.start_with_video_filter(screen_path, &decode_filters.join(","))?;
+        }
     }
 
     // Webcam decoder if planned and available.
@@ -1010,11 +1030,21 @@ async fn export_video_gpu_once(
         view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
     });
     // NV12 converter: converts NV12 frames to RGBA on GPU with optional crop
+    let nv12_source_width = if normalize_odd_source_nv12 {
+        video_w
+    } else {
+        original_width
+    };
+    let nv12_source_height = if normalize_odd_source_nv12 {
+        video_h
+    } else {
+        original_height
+    };
     let nv12_converter = Nv12Converter::new(
         renderer.device(),
         renderer.queue(),
-        original_width,
-        original_height,
+        nv12_source_width,
+        nv12_source_height,
     );
     let output_texture = renderer.create_output_texture(composition_w, composition_h);
     let rgba_to_nv12 = RgbaToNv12Converter::new(
@@ -1313,7 +1343,7 @@ async fn export_video_gpu_once(
                 width: c.width,
                 height: c.height,
             });
-            nv12_converter.convert(&screen_frame.data, video_texture, gpu_crop);
+            nv12_converter.convert(&screen_frame.data, video_texture, gpu_crop)?;
         }
 
         let render_plan = plan_frame_render(

@@ -10,6 +10,7 @@ use moonsnap_domain::video_project::{
 };
 use moonsnap_export::frame_path_plan::can_use_nv12_fast_path;
 use moonsnap_render::cursor_overlay_layer::{CursorOverlayMotionBlur, CursorOverlayPrimitive};
+use moonsnap_render::nv12_converter::Nv12Converter;
 use moonsnap_render::rgba_to_nv12::{nv12_padded_bytes_per_row, RgbaToNv12Converter};
 use moonsnap_render::types::{
     BackgroundStyle, BackgroundType, DecodedFrame, PixelFormat, RenderOptions, ZoomState,
@@ -753,6 +754,71 @@ fn test_gpu_rgba_to_nv12_conversion_preserves_bt709_layout_and_range() {
         assert!(uv[0].abs_diff(102) <= 1, "unexpected U value: {uv:?}");
         assert!(uv[1].abs_diff(240) <= 1, "unexpected V value: {uv:?}");
     }
+}
+
+#[test]
+fn test_gpu_nv12_persistent_upload_ring_preserves_pixels_across_reuse() {
+    let renderer = match pollster::block_on(crate::rendering::renderer::Renderer::new()) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("[SKIP] GPU not available: {error}");
+            return;
+        },
+    };
+    let width = 4;
+    let height = 4;
+    let output = renderer.create_output_texture(width, height);
+    let converter = Nv12Converter::new(renderer.device(), renderer.queue(), width, height);
+
+    // Limited-range neutral gray. Five conversions force reuse beyond the
+    // three-slot upload ring and exercise async remapping.
+    let mut nv12 = vec![126u8; (width * height) as usize];
+    nv12.extend(vec![128u8; (width * height / 2) as usize]);
+    for _ in 0..5 {
+        converter
+            .convert(&nv12, &output, None)
+            .expect("convert mapped NV12 frame");
+    }
+
+    let pixels = pollster::block_on(renderer.read_texture(&output, width, height));
+    assert_eq!(pixels.len(), (width * height * 4) as usize);
+    for pixel in pixels.chunks_exact(4) {
+        assert!(
+            pixel[0].abs_diff(pixel[1]) <= 2 && pixel[1].abs_diff(pixel[2]) <= 2,
+            "neutral NV12 should remain neutral RGB: {pixel:?}"
+        );
+        assert!(
+            (110..=145).contains(&pixel[0]),
+            "unexpected luma: {pixel:?}"
+        );
+        assert_eq!(pixel[3], 255);
+    }
+}
+
+#[test]
+#[ignore = "manual 4K GPU upload throughput smoke test"]
+fn test_gpu_nv12_persistent_upload_ring_4k_smoke() {
+    let renderer = crate::rendering::renderer::Renderer::new();
+    let renderer = pollster::block_on(renderer).expect("create GPU renderer");
+    let width = 3840;
+    let height = 1906;
+    let output = renderer.create_output_texture(width, height);
+    let converter = Nv12Converter::new(renderer.device(), renderer.queue(), width, height);
+    let nv12 = vec![128u8; (width * height * 3 / 2) as usize];
+    let frame_count = 30;
+    let started = std::time::Instant::now();
+    for _ in 0..frame_count {
+        converter
+            .convert(&nv12, &output, None)
+            .expect("convert 4K mapped NV12 frame");
+    }
+    let elapsed = started.elapsed();
+    let _ = renderer.device().poll(wgpu::PollType::Wait);
+    eprintln!(
+        "[NV12_UPLOAD_BENCH] frames={frame_count} total_ms={:.2} avg_submit_ms={:.2}",
+        elapsed.as_secs_f64() * 1000.0,
+        elapsed.as_secs_f64() * 1000.0 / f64::from(frame_count),
+    );
 }
 
 /// GPU pixel test: Render a frame with webcam overlay and verify position.

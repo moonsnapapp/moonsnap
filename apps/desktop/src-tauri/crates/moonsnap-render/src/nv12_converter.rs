@@ -7,8 +7,12 @@
 //! Crop is applied during conversion via viewport + UV offset, eliminating
 //! the CPU `crop_decoded_frame` path for NV12 frames.
 
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::sync::{mpsc, Arc, Mutex};
 use wgpu::{Device, Queue};
+
+const UPLOAD_RING_SIZE: usize = 3;
+const COPY_ROW_ALIGNMENT: u32 = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
 
 /// Crop rectangle in source video pixel coordinates.
 #[derive(Debug, Clone, Copy)]
@@ -108,12 +112,27 @@ pub struct Nv12Converter {
     queue: Arc<Queue>,
     y_texture: wgpu::Texture,
     uv_texture: wgpu::Texture,
-    sampler: wgpu::Sampler,
     pipeline: wgpu::RenderPipeline,
-    bind_group_layout: wgpu::BindGroupLayout,
+    bind_group: wgpu::BindGroup,
     params_buffer: wgpu::Buffer,
+    upload_ring: Mutex<Nv12UploadRing>,
     source_width: u32,
     source_height: u32,
+}
+
+struct Nv12UploadSlot {
+    buffer: wgpu::Buffer,
+}
+
+struct Nv12UploadRing {
+    slots: Vec<Nv12UploadSlot>,
+    available: VecDeque<usize>,
+    completion_tx: mpsc::Sender<Result<usize, String>>,
+    completion_rx: mpsc::Receiver<Result<usize, String>>,
+    padded_bytes_per_row: u32,
+    uv_offset: u64,
+    params_offset: u64,
+    buffer_size: u64,
 }
 
 impl Nv12Converter {
@@ -265,15 +284,69 @@ impl Nv12Converter {
             mapped_at_creation: false,
         });
 
+        let y_view = y_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = uv_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("NV12 Bind Group"),
+            layout: &bind_group_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: params_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+            ],
+        });
+
+        let padded_bytes_per_row = source_width.div_ceil(COPY_ROW_ALIGNMENT) * COPY_ROW_ALIGNMENT;
+        let uv_offset = u64::from(padded_bytes_per_row) * u64::from(source_height);
+        let pixel_bytes =
+            u64::from(padded_bytes_per_row) * u64::from(source_height + source_height / 2);
+        let upload_alignment = u64::from(COPY_ROW_ALIGNMENT);
+        let params_offset = pixel_bytes.div_ceil(upload_alignment) * upload_alignment;
+        let buffer_size = params_offset + std::mem::size_of::<Nv12Params>() as u64;
+        let slots = (0..UPLOAD_RING_SIZE)
+            .map(|_| Nv12UploadSlot {
+                buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("NV12 Persistent Upload Buffer"),
+                    size: buffer_size,
+                    usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                    mapped_at_creation: true,
+                }),
+            })
+            .collect();
+        let (completion_tx, completion_rx) = mpsc::channel();
+        let upload_ring = Mutex::new(Nv12UploadRing {
+            slots,
+            available: (0..UPLOAD_RING_SIZE).collect(),
+            completion_tx,
+            completion_rx,
+            padded_bytes_per_row,
+            uv_offset,
+            params_offset,
+            buffer_size,
+        });
+
         Self {
             device,
             queue,
             y_texture,
             uv_texture,
-            sampler,
             pipeline,
-            bind_group_layout,
+            bind_group,
             params_buffer,
+            upload_ring,
             source_width,
             source_height,
         }
@@ -292,55 +365,20 @@ impl Nv12Converter {
         nv12_data: &[u8],
         target_texture: &wgpu::Texture,
         crop: Option<CropRect>,
-    ) {
+    ) -> Result<(), String> {
         let w = self.source_width;
         let h = self.source_height;
         let y_plane_size = (w * h) as usize;
 
-        // Upload Y plane (R8Unorm: 1 byte per pixel, bytes_per_row = width)
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.y_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &nv12_data[..y_plane_size],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w),
-                rows_per_image: Some(h),
-            },
-            wgpu::Extent3d {
-                width: w,
-                height: h,
-                depth_or_array_layers: 1,
-            },
-        );
-
-        // Upload UV plane (Rg8Unorm: 2 bytes per texel, width/2 texels per row)
-        // bytes_per_row = width (because width/2 texels × 2 bytes each = width bytes)
         let uv_w = w / 2;
         let uv_h = h / 2;
-        self.queue.write_texture(
-            wgpu::TexelCopyTextureInfo {
-                texture: &self.uv_texture,
-                mip_level: 0,
-                origin: wgpu::Origin3d::ZERO,
-                aspect: wgpu::TextureAspect::All,
-            },
-            &nv12_data[y_plane_size..],
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(w), // width/2 texels * 2 bytes = width
-                rows_per_image: Some(uv_h),
-            },
-            wgpu::Extent3d {
-                width: uv_w,
-                height: uv_h,
-                depth_or_array_layers: 1,
-            },
-        );
+        let expected_size = y_plane_size + (w * uv_h) as usize;
+        if nv12_data.len() < expected_size {
+            return Err(format!(
+                "NV12 frame is too small: received {} bytes, expected at least {expected_size}",
+                nv12_data.len()
+            ));
+        }
 
         // Compute crop parameters
         let (crop_x, crop_y, crop_w, crop_h) = match crop {
@@ -353,8 +391,31 @@ impl Nv12Converter {
             crop_offset: [crop_x, crop_y, 0.0, 0.0],
             crop_size: [crop_w, crop_h, 0.0, 0.0],
         };
-        self.queue
-            .write_buffer(&self.params_buffer, 0, bytemuck::cast_slice(&[params]));
+        let mut upload_ring = self
+            .upload_ring
+            .lock()
+            .map_err(|_| "NV12 upload ring lock was poisoned".to_string())?;
+        let slot_index = acquire_upload_slot(&self.device, &mut upload_ring)?;
+        let padded_bytes_per_row = upload_ring.padded_bytes_per_row;
+        let uv_offset = upload_ring.uv_offset;
+        let params_offset = upload_ring.params_offset;
+        let buffer_size = upload_ring.buffer_size;
+        let slot = &upload_ring.slots[slot_index];
+        {
+            let mut mapped = slot.buffer.slice(..).get_mapped_range_mut();
+            write_nv12_upload(
+                &mut mapped,
+                nv12_data,
+                w,
+                h,
+                padded_bytes_per_row,
+                uv_offset as usize,
+            )?;
+            let params_bytes = bytemuck::bytes_of(&params);
+            let params_start = params_offset as usize;
+            mapped[params_start..params_start + params_bytes.len()].copy_from_slice(params_bytes);
+        }
+        slot.buffer.unmap();
 
         // Create Rgba8Unorm view of target texture (avoids double-gamma)
         let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor {
@@ -362,41 +423,63 @@ impl Nv12Converter {
             ..Default::default()
         });
 
-        let y_view = self
-            .y_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-        let uv_view = self
-            .uv_texture
-            .create_view(&wgpu::TextureViewDescriptor::default());
-
-        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("NV12 Bind Group"),
-            layout: &self.bind_group_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.params_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&y_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&uv_view),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.sampler),
-                },
-            ],
-        });
-
         let mut encoder = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("NV12 Convert Encoder"),
             });
+
+        // One mapped upload buffer feeds both texture planes and the uniform,
+        // then conversion renders in the same queue submission.
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &slot.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.y_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        encoder.copy_buffer_to_texture(
+            wgpu::TexelCopyBufferInfo {
+                buffer: &slot.buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: uv_offset,
+                    bytes_per_row: Some(padded_bytes_per_row),
+                    rows_per_image: Some(uv_h),
+                },
+            },
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.uv_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::Extent3d {
+                width: uv_w,
+                height: uv_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        encoder.copy_buffer_to_buffer(
+            &slot.buffer,
+            params_offset,
+            &self.params_buffer,
+            0,
+            std::mem::size_of::<Nv12Params>() as u64,
+        );
 
         {
             let mut render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -426,10 +509,123 @@ impl Nv12Converter {
             );
 
             render_pass.set_pipeline(&self.pipeline);
-            render_pass.set_bind_group(0, &bind_group, &[]);
+            render_pass.set_bind_group(0, &self.bind_group, &[]);
             render_pass.draw(0..3, 0..1);
         }
 
         self.queue.submit(Some(encoder.finish()));
+        let completion_tx = upload_ring.completion_tx.clone();
+        slot.buffer
+            .slice(..buffer_size)
+            .map_async(wgpu::MapMode::Write, move |result| {
+                let result = result
+                    .map(|()| slot_index)
+                    .map_err(|error| format!("Failed to remap NV12 upload buffer: {error}"));
+                let _ = completion_tx.send(result);
+            });
+        Ok(())
+    }
+}
+
+fn acquire_upload_slot(device: &wgpu::Device, ring: &mut Nv12UploadRing) -> Result<usize, String> {
+    while let Ok(completion) = ring.completion_rx.try_recv() {
+        ring.available.push_back(completion?);
+    }
+    if let Some(slot_index) = ring.available.pop_front() {
+        return Ok(slot_index);
+    }
+
+    let _ = device.poll(wgpu::PollType::Poll);
+    while let Ok(completion) = ring.completion_rx.try_recv() {
+        ring.available.push_back(completion?);
+    }
+    if let Some(slot_index) = ring.available.pop_front() {
+        return Ok(slot_index);
+    }
+
+    // The three-buffer ring normally hides GPU upload latency. Only wait when
+    // conversion has caught all three in-flight buffers.
+    let _ = device.poll(wgpu::PollType::Wait);
+    let completion = ring
+        .completion_rx
+        .recv()
+        .map_err(|_| "NV12 upload completion channel disconnected".to_string())??;
+    Ok(completion)
+}
+
+fn write_nv12_upload(
+    destination: &mut [u8],
+    source: &[u8],
+    width: u32,
+    height: u32,
+    padded_bytes_per_row: u32,
+    uv_offset: usize,
+) -> Result<(), String> {
+    let row_bytes = width as usize;
+    let stride = padded_bytes_per_row as usize;
+    let y_rows = height as usize;
+    let uv_rows = (height / 2) as usize;
+    let y_bytes = row_bytes
+        .checked_mul(y_rows)
+        .ok_or_else(|| "NV12 Y plane dimensions overflowed".to_string())?;
+    let expected_source = y_bytes
+        .checked_add(row_bytes.saturating_mul(uv_rows))
+        .ok_or_else(|| "NV12 UV plane dimensions overflowed".to_string())?;
+    let expected_destination = uv_offset
+        .checked_add(stride.saturating_mul(uv_rows))
+        .ok_or_else(|| "NV12 upload dimensions overflowed".to_string())?;
+    if source.len() < expected_source || destination.len() < expected_destination {
+        return Err(format!(
+            "NV12 upload buffers are too small: source={}/{expected_source}, destination={}/{expected_destination}",
+            source.len(),
+            destination.len(),
+        ));
+    }
+
+    if stride == row_bytes {
+        destination[..expected_source].copy_from_slice(&source[..expected_source]);
+        return Ok(());
+    }
+
+    for row in 0..y_rows {
+        let source_start = row * row_bytes;
+        let destination_start = row * stride;
+        destination[destination_start..destination_start + row_bytes]
+            .copy_from_slice(&source[source_start..source_start + row_bytes]);
+    }
+    for row in 0..uv_rows {
+        let source_start = y_bytes + row * row_bytes;
+        let destination_start = uv_offset + row * stride;
+        destination[destination_start..destination_start + row_bytes]
+            .copy_from_slice(&source[source_start..source_start + row_bytes]);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_nv12_upload;
+
+    #[test]
+    fn packs_nv12_planes_into_padded_gpu_rows() {
+        let source = (1u8..=12).collect::<Vec<_>>();
+        let mut destination = vec![0u8; 18];
+
+        write_nv12_upload(&mut destination, &source, 4, 2, 6, 12).expect("pack NV12");
+
+        assert_eq!(
+            destination,
+            vec![1, 2, 3, 4, 0, 0, 5, 6, 7, 8, 0, 0, 9, 10, 11, 12, 0, 0]
+        );
+    }
+
+    #[test]
+    fn copies_aligned_nv12_frame_contiguously() {
+        let source = (1u8..=12).collect::<Vec<_>>();
+        let mut destination = vec![0u8; 12];
+
+        write_nv12_upload(&mut destination, &source, 4, 2, 4, 8).expect("copy NV12");
+
+        assert_eq!(destination, source);
     }
 }

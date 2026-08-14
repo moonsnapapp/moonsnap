@@ -50,7 +50,7 @@ pub fn plan_video_export(project: &VideoProject) -> VideoExportPlan {
         project.export.background.padding,
     );
 
-    let use_nv12_decode = can_use_nv12_fast_path(
+    let direct_nv12_decode = can_use_nv12_fast_path(
         original_width,
         original_height,
         dimensions.crop_enabled,
@@ -61,6 +61,10 @@ pub fn plan_video_export(project: &VideoProject) -> VideoExportPlan {
     );
     let force_even_source_crop = !dimensions.crop_enabled
         && (original_width != dimensions.video_width || original_height != dimensions.video_height);
+    // An odd no-crop source can still use NV12 when FFmpeg normalizes it to
+    // the planned even video dimensions during linear decode. Segmented
+    // filter graphs retain the existing RGBA fallback for now.
+    let use_nv12_decode = direct_nv12_decode || (force_even_source_crop && !timeline.has_segments);
     let decode = plan_stream_decode(project, &timeline, use_nv12_decode);
 
     VideoExportPlan {
@@ -76,7 +80,7 @@ pub fn plan_video_export(project: &VideoProject) -> VideoExportPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use moonsnap_project_types::video_project::VideoProject;
+    use moonsnap_project_types::video_project::{TrimSegment, VideoProject};
 
     #[test]
     fn builds_export_plan_for_default_project() {
@@ -107,6 +111,22 @@ mod tests {
         assert_eq!(plan.dimensions.video_height, 1078);
         assert!(plan.force_even_source_crop);
         assert!(!plan.dimensions.crop_enabled);
+        assert!(plan.use_nv12_decode);
+    }
+
+    #[test]
+    fn keeps_segmented_odd_sources_on_rgba_decode() {
+        let mut project = VideoProject::new("screen.mp4", 1919, 1079, 2_000, 30);
+        project.timeline.segments = vec![TrimSegment {
+            id: "segment".to_string(),
+            source_start_ms: 0,
+            source_end_ms: 2_000,
+            speed: 1.0,
+        }];
+
+        let plan = plan_video_export(&project);
+
+        assert!(plan.force_even_source_crop);
         assert!(!plan.use_nv12_decode);
     }
 

@@ -90,6 +90,18 @@ impl StreamDecoder {
         self
     }
 
+    /// Override decoded output dimensions. Used to normalize odd capture edges
+    /// before raw NV12 leaves FFmpeg.
+    pub fn with_output_dimensions(mut self, width: u32, height: u32) -> Self {
+        self.width = width;
+        self.height = height;
+        self.frame_size = match self.pixel_format {
+            PixelFormat::Rgba => (width * height * 4) as usize,
+            PixelFormat::Nv12 => (width * height * 3 / 2) as usize,
+        };
+        self
+    }
+
     /// Start the decoder with a single FFmpeg process.
     pub fn start(&mut self, path: &Path) -> Result<(), String> {
         let mut input_args = Vec::new();
@@ -105,12 +117,17 @@ impl StreamDecoder {
     /// Used to downsample the source to the export frame rate so the decode
     /// task reads frames at the same cadence the renderer expects.
     pub fn start_with_resample_fps(&mut self, path: &Path, target_fps: u32) -> Result<(), String> {
+        self.start_with_video_filter(path, &format!("fps={}", target_fps.max(1)))
+    }
+
+    /// Start with a simple filter chain applied to the primary video stream.
+    pub fn start_with_video_filter(&mut self, path: &Path, filter: &str) -> Result<(), String> {
         let mut input_args = Vec::new();
         if self.start_time_secs > 0.0 {
             input_args.extend(["-ss".to_string(), format!("{:.3}", self.start_time_secs)]);
         }
         input_args.extend(["-i".to_string(), path.to_string_lossy().into_owned()]);
-        let filter = format!("[0:v]fps={}[vout]", target_fps.max(1));
+        let filter = format!("[0:v]{filter}[vout]");
         self.start_with_inputs(input_args, Some(&filter))
     }
 
