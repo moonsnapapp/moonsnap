@@ -10,6 +10,7 @@ use moonsnap_domain::video_project::{
 };
 use moonsnap_export::frame_path_plan::can_use_nv12_fast_path;
 use moonsnap_render::cursor_overlay_layer::{CursorOverlayMotionBlur, CursorOverlayPrimitive};
+use moonsnap_render::rgba_to_nv12::RgbaToNv12Converter;
 use moonsnap_render::types::{
     BackgroundStyle, BackgroundType, DecodedFrame, PixelFormat, RenderOptions, ZoomState,
 };
@@ -665,6 +666,59 @@ fn test_gpu_cursor_motion_blur_renders_base_and_trail() {
         (30..55).any(|x| (58..70).any(|y| is_lit(x, y))),
         "motion-blur trail must render behind the cursor"
     );
+}
+
+#[test]
+fn test_gpu_rgba_to_nv12_conversion_preserves_bt709_layout_and_range() {
+    let renderer = match pollster::block_on(crate::rendering::renderer::Renderer::new()) {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("[SKIP] GPU not available: {error}");
+            return;
+        },
+    };
+    let mut compositor = crate::rendering::compositor::Compositor::new(&renderer);
+    // Width 6 deliberately exercises removal of the GPU's 4-byte row padding.
+    let out_w = 6;
+    let out_h = 2;
+    let screen_frame = make_solid_frame(out_w, out_h, 255, 0, 0);
+    let render_options = RenderOptions {
+        output_width: out_w,
+        output_height: out_h,
+        use_manual_composition: false,
+        zoom: ZoomState::identity(),
+        zoom_motion_blur: Default::default(),
+        webcam: None,
+        cursor: None,
+        background: Default::default(),
+    };
+
+    let nv12 = pollster::block_on(async {
+        let output_texture = compositor
+            .composite(&renderer, &screen_frame, &render_options, 0.0)
+            .await;
+        let converter = RgbaToNv12Converter::new(
+            renderer.device(),
+            renderer.queue(),
+            &output_texture,
+            out_w,
+            out_h,
+        )
+        .expect("NV12 converter");
+        let staging = converter.create_staging_buffer();
+        converter.submit_readback(&staging);
+        converter.complete_readback_into(&staging, Vec::new()).await
+    });
+
+    assert_eq!(nv12.len(), 18);
+    assert!(
+        nv12[..12].iter().all(|y| y.abs_diff(63) <= 1),
+        "BT.709 limited-range red luma should be approximately 63: {nv12:?}"
+    );
+    for uv in nv12[12..].chunks_exact(2) {
+        assert!(uv[0].abs_diff(102) <= 1, "unexpected U value: {uv:?}");
+        assert!(uv[1].abs_diff(240) <= 1, "unexpected V value: {uv:?}");
+    }
 }
 
 /// GPU pixel test: Render a frame with webcam overlay and verify position.

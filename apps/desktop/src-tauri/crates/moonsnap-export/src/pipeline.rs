@@ -117,16 +117,15 @@ where
     let handle = tokio::task::spawn_blocking(move || {
         let mut frame_count = 0u32;
 
-        while let Some(mut rgba_data) = rx.blocking_recv() {
-            if let Err(e) = write_frame(&rgba_data) {
+        while let Some(mut frame_data) = rx.blocking_recv() {
+            if let Err(e) = write_frame(&frame_data) {
                 log::error!("[PIPELINE] Encode write error: {}", e);
                 return Err(e);
             }
-            // Return the allocation to the render/readback stage. At 4K each
-            // frame is ~32 MiB, so retaining capacity avoids a large heap
-            // allocation and free on every encoded frame.
-            rgba_data.clear();
-            let _ = recycle_tx.send(rgba_data);
+            // Return the multi-megabyte allocation to the render/readback
+            // stage instead of allocating and freeing it every frame.
+            frame_data.clear();
+            let _ = recycle_tx.send(frame_data);
             frame_count += 1;
         }
 

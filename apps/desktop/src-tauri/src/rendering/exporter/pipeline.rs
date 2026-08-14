@@ -47,7 +47,7 @@ pub fn spawn_decode_task(
 
 /// Spawns an encode task that writes rendered frames to FFmpeg.
 ///
-/// The task reads RGBA frames from the channel and writes them to FFmpeg's
+/// The task reads raw frames from the channel and writes them to FFmpeg's
 /// stdin. Uses `spawn_blocking` since the entire loop is blocking I/O
 /// (`stdin.write_all`), which would otherwise stall the tokio runtime.
 ///
@@ -56,16 +56,16 @@ pub fn spawn_encode_task(
     mut stdin: ChildStdin,
     expected_frame_size: usize,
 ) -> shared_pipeline::EncodePipeline {
-    shared_pipeline::spawn_encode_task(move |rgba_data| {
-        if rgba_data.len() != expected_frame_size {
+    shared_pipeline::spawn_encode_task(move |frame_data| {
+        if frame_data.len() != expected_frame_size {
             return Err(format!(
-                "Invalid RGBA frame size: received {} bytes, expected {}",
-                rgba_data.len(),
+                "Invalid encoder frame size: received {} bytes, expected {}",
+                frame_data.len(),
                 expected_frame_size
             ));
         }
         stdin
-            .write_all(rgba_data)
+            .write_all(frame_data)
             .map_err(|e| format!("FFmpeg write failed: {}", e))
     })
 }

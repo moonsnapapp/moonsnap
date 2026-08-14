@@ -147,7 +147,9 @@ impl Renderer {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT
                 | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::TEXTURE_BINDING,
-            view_formats: &[],
+            // Export reads the stored sRGB bytes through a non-sRGB view before
+            // applying the BT.709 GPU conversion.
+            view_formats: &[wgpu::TextureFormat::Rgba8Unorm],
         })
     }
 

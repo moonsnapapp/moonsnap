@@ -9,6 +9,7 @@ pub mod cursor_plan;
 pub mod nv12_converter;
 pub mod parity;
 pub mod prerendered_text;
+pub mod rgba_to_nv12;
 pub mod scene;
 pub mod text;
 pub mod text_layer;

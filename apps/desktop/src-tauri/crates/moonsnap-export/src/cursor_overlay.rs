@@ -299,7 +299,10 @@ where
     }
 
     CursorOverlayPipelinePlan {
-        skip_cpu_composite: gpu_overlay.is_some(),
+        // Raster lookup is identical for GPU and CPU paths. When no raster is
+        // available, retrying after NV12 readback cannot produce a cursor and
+        // would force the entire export back through RGBA CPU compositing.
+        skip_cpu_composite: true,
         gpu_overlay,
     }
 }
@@ -627,5 +630,23 @@ mod tests {
             |_cursor_id| None,
         );
         assert!(rgba.iter().any(|v| *v > 0));
+    }
+
+    #[test]
+    fn missing_raster_does_not_request_an_identical_cpu_retry() {
+        let plan = plan_cursor_overlay_pipeline(
+            &default_context(CursorType::Auto),
+            CursorOverlayFrameRequest {
+                camera_only_opacity: 0.0,
+                zoom_state: ZoomState::identity(),
+                sample: default_sample(),
+                fallback_shape: DummyShape::Arrow,
+            },
+            |_shape, _target_height| None,
+            |_cursor_id| None,
+        );
+
+        assert!(plan.gpu_overlay.is_none());
+        assert!(plan.skip_cpu_composite);
     }
 }

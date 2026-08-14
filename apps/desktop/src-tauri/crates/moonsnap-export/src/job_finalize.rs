@@ -276,7 +276,7 @@ mod tests {
         rt.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
             state.pending_cpu = Some(PendingCpuWork {
-                rgba_data: vec![42],
+                frame_data: vec![42],
                 skip_cursor_composite: true,
                 camera_only_opacity: 0.0,
                 source_time_ms: 0,
@@ -297,7 +297,7 @@ mod tests {
                 move |cpu_work| {
                     let seen = Arc::clone(&seen_clone);
                     async move {
-                        seen.lock().expect("seen lock").push(cpu_work.rgba_data[0]);
+                        seen.lock().expect("seen lock").push(cpu_work.frame_data[0]);
                     }
                 },
             )
@@ -314,7 +314,7 @@ mod tests {
         rt.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
             state.pending_cpu = Some(PendingCpuWork {
-                rgba_data: vec![9],
+                frame_data: vec![9],
                 skip_cursor_composite: false,
                 camera_only_opacity: 0.0,
                 source_time_ms: 0,

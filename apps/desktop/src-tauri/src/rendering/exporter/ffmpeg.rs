@@ -7,7 +7,7 @@ use moonsnap_domain::video_export::{ExportProgress, ExportStage};
 use moonsnap_export::encoder_selection::select_encoder_with_probe;
 use moonsnap_export::ffmpeg_plan::{
     build_encoder_args, collect_source_audio_segments, prepare_audio_input_request,
-    EncoderArgsBuildRequest,
+    EncoderArgsBuildRequest, RawVideoPixelFormat,
 };
 use moonsnap_export::temp_file::stage_embedded_temp_file;
 use tauri::{AppHandle, Emitter};
@@ -143,13 +143,14 @@ fn ensure_typewriter_loop_sound_file() -> Result<PathBuf, String> {
     stage_embedded_temp_file(TYPEWRITER_LOOP_AUDIO_FILE_NAME, TYPEWRITER_LOOP_AUDIO_BYTES)
 }
 
-/// Start FFmpeg process for encoding raw RGBA input.
+/// Start FFmpeg process for encoding raw stdin frames.
 pub fn start_ffmpeg_encoder(
     project: &VideoProject,
     output_path: &Path,
     width: u32,
     height: u32,
     fps: u32,
+    input_pixel_format: RawVideoPixelFormat,
 ) -> Result<Child, String> {
     let ffmpeg_path = moonsnap_media::ffmpeg::find_ffmpeg().ok_or("FFmpeg not found")?;
 
@@ -186,6 +187,7 @@ pub fn start_ffmpeg_encoder(
         output_path: output_path.to_string_lossy().into_owned(),
         format: project.export.format,
         quality: project.export.quality,
+        input_pixel_format,
         mp4_encoder_config,
         audio_input_request,
         source_audio_segments: collect_source_audio_segments(project),

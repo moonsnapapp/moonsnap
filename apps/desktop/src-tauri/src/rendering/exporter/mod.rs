@@ -3,7 +3,8 @@
 //! Like Cap, we:
 //! 1. Decode frames with FFmpeg (streaming - ONE process, not per-frame)
 //! 2. Render on GPU with zoom/webcam effects
-//! 3. Pipe rendered RGBA frames to FFmpeg for encoding only
+//! 3. Convert final RGBA compositions to NV12 on GPU
+//! 4. Pipe compact NV12 frames to FFmpeg for encoding only
 
 mod ffmpeg;
 mod pipeline;
@@ -25,6 +26,7 @@ use moonsnap_export::export_job::{
     run_export_loop_with_context, ExportLoopDirective, ExportLoopExit,
 };
 use moonsnap_export::export_plan::plan_video_export;
+use moonsnap_export::ffmpeg_plan::RawVideoPixelFormat;
 use moonsnap_export::frame_composition::{build_frame_composition, FrameCompositionRequest};
 use moonsnap_export::frame_context::{
     build_frame_scene_context, build_frame_timeline_context, should_log_camera_transition_debug,
@@ -68,6 +70,7 @@ use moonsnap_domain::video_project::{
     AnnotationSegment, CursorType, TextAnimation, TextSegment, TrimSegment, VideoProject, XY,
 };
 use moonsnap_render::nv12_converter::{CropRect, Nv12Converter};
+use moonsnap_render::rgba_to_nv12::{nv12_frame_size, RgbaToNv12Converter};
 use moonsnap_render::scene::SceneInterpolator;
 use moonsnap_render::types::{BackgroundStyle, PixelFormat, TextOverlayQuad};
 use moonsnap_render::webcam_overlay::is_webcam_visible_at;
@@ -359,7 +362,7 @@ fn apply_cpu_compositing(pending: &mut PendingCpuWork, ctx: &CpuCompositeCtx) {
     };
 
     composite_cursor_overlay_frame(
-        &mut pending.rgba_data,
+        &mut pending.frame_data,
         &overlay_ctx,
         CursorOverlayFrameRequest {
             camera_only_opacity: pending.camera_only_opacity,
@@ -380,6 +383,23 @@ fn apply_cpu_compositing(pending: &mut PendingCpuWork, ctx: &CpuCompositeCtx) {
         },
         |cursor_id| cursor_interp.get_cursor_image(cursor_id),
     );
+}
+
+fn apply_cpu_compositing_for_format(
+    pending: &mut PendingCpuWork,
+    ctx: &CpuCompositeCtx,
+    input_format: RawVideoPixelFormat,
+) {
+    if pending.skip_cursor_composite {
+        return;
+    }
+    if matches!(input_format, RawVideoPixelFormat::Rgba) {
+        apply_cpu_compositing(pending, ctx);
+    } else {
+        // NV12 is a job-wide encoder contract. Cursor planning keeps supported
+        // overlays on GPU; never interpret compact YUV bytes as RGBA here.
+        log::warn!("[EXPORT] Skipping unavailable CPU cursor retry for NV12 output");
+    }
 }
 
 pub async fn export_video_gpu(
@@ -738,17 +758,31 @@ async fn export_video_gpu_once(
         "Starting encoder...",
     );
 
-    // Start FFmpeg encoder (takes raw RGBA from stdin)
-    let mut ffmpeg = start_ffmpeg_encoder(&project, &output_path, out_w, out_h, fps)?;
+    let encoder_input_format = RawVideoPixelFormat::Nv12;
+    // Start FFmpeg encoder (takes GPU-converted NV12 from stdin)
+    let mut ffmpeg = start_ffmpeg_encoder(
+        &project,
+        &output_path,
+        out_w,
+        out_h,
+        fps,
+        encoder_input_format,
+    )?;
     let stdin = ffmpeg.stdin.take().ok_or("Failed to get FFmpeg stdin")?;
 
     // Spawn encode task for pipeline parallelism
-    let expected_rgba_frame_size = (out_w as usize)
-        .checked_mul(out_h as usize)
-        .and_then(|pixels| pixels.checked_mul(4))
-        .ok_or_else(|| format!("Export dimensions are too large: {out_w}x{out_h}"))?;
+    let expected_frame_size = nv12_frame_size(out_w, out_h);
+    let rgba_frame_size = (out_w as usize)
+        .saturating_mul(out_h as usize)
+        .saturating_mul(4);
+    log::info!(
+        "[EXPORT] GPU NV12 output: {} bytes/frame (RGBA would be {}, {:.1}% less readback/pipe bandwidth)",
+        expected_frame_size,
+        rgba_frame_size,
+        (1.0 - expected_frame_size as f64 / rgba_frame_size.max(1) as f64) * 100.0,
+    );
     let (encode_tx, recycled_frame_rx, encode_handle) =
-        spawn_encode_task(stdin, expected_rgba_frame_size);
+        spawn_encode_task(stdin, expected_frame_size);
 
     // Create zoom interpolator
     let zoom_interpolator = ZoomInterpolator::new(&project.zoom);
@@ -845,14 +879,21 @@ async fn export_video_gpu_once(
         original_height,
     );
     let output_texture = renderer.create_output_texture(composition_w, composition_h);
+    let rgba_to_nv12 = RgbaToNv12Converter::new(
+        renderer.device(),
+        renderer.queue(),
+        &output_texture,
+        composition_w,
+        composition_h,
+    )?;
     // Triple-buffered staging: we read from the buffer submitted 2 iterations
     // ago, giving the GPU two full frame times (~46ms) to finish render + copy.
-    // This eliminates both the GPU fence wait (~6.5ms) and ensures readback
-    // cost is purely the PCIe data transfer (~7ms).
+    // This eliminates the GPU fence wait and leaves only the compact NV12
+    // transfer (37.5% of the former RGBA readback size).
     let staging_buffers = [
-        renderer.create_staging_buffer(composition_w, composition_h),
-        renderer.create_staging_buffer(composition_w, composition_h),
-        renderer.create_staging_buffer(composition_w, composition_h),
+        rgba_to_nv12.create_staging_buffer(),
+        rgba_to_nv12.create_staging_buffer(),
+        rgba_to_nv12.create_staging_buffer(),
     ];
 
     // Build constant context for CPU compositing (shared across all frames)
@@ -901,6 +942,7 @@ async fn export_video_gpu_once(
     let nv12_converter_ref = &nv12_converter;
     let video_texture_ref = &video_texture;
     let output_texture_ref = &output_texture;
+    let rgba_to_nv12_ref = &rgba_to_nv12;
     let staging_buffers_ref = &staging_buffers;
     let background_style_ref = &background_style;
     let timeline_captions_ref = &timeline_captions;
@@ -914,7 +956,7 @@ async fn export_video_gpu_once(
     // Pipeline with triple-buffered staging (4-stage depth):
     //   1. complete_readback for frame N-2  → ~0ms fence (GPU done 2 iters ago) + data copy
     //   2. GPU render + submit_readback(buf[i]) for frame N
-    //   3. CPU composite + encode frame N-3 → overlaps with GPU render of frame N
+    //   3. Optional CPU fallback + encode frame N-3 → overlaps with GPU render of frame N
     // The readback queue holds up to 2 entries; we only complete the oldest
     // (submitted 2 iterations ago, guaranteed complete). This eliminates the
     // GPU fence wait entirely — readback is pure PCIe data transfer.
@@ -940,6 +982,7 @@ async fn export_video_gpu_once(
         let nv12_converter = nv12_converter_ref;
         let video_texture = video_texture_ref;
         let output_texture = output_texture_ref;
+        let rgba_to_nv12 = rgba_to_nv12_ref;
         let staging_buffers = staging_buffers_ref;
         let background_style = background_style_ref;
         let timeline_captions = timeline_captions_ref;
@@ -960,13 +1003,8 @@ async fn export_video_gpu_once(
         let t_readback_start = std::time::Instant::now();
         if loop_state
             .promote_oldest_readback_to_pending_cpu(|staging_buf_idx| {
-                let frame = take_recycled_frame(recycled_frame_rx, expected_rgba_frame_size);
-                renderer.complete_readback_into(
-                    &staging_buffers[staging_buf_idx],
-                    composition_w,
-                    composition_h,
-                    frame,
-                )
+                let frame = take_recycled_frame(recycled_frame_rx, expected_frame_size);
+                rgba_to_nv12.complete_readback_into(&staging_buffers[staging_buf_idx], frame)
             })
             .await
         {
@@ -1003,16 +1041,14 @@ async fn export_video_gpu_once(
         if should_skip_frame {
             if let Some(mut prev) = loop_state.pending_cpu.take() {
                 let t_cpu_start = std::time::Instant::now();
-                if !prev.skip_cursor_composite {
-                    apply_cpu_compositing(&mut prev, cpu_ctx);
-                }
+                apply_cpu_compositing_for_format(&mut prev, cpu_ctx, encoder_input_format);
                 loop_state
                     .timing
                     .add_cpu_us(t_cpu_start.elapsed().as_micros() as u64);
 
                 let t_encode_start = std::time::Instant::now();
                 let sent_count = prev.output_frame_idx + 1;
-                if encode_tx.send(prev.rgba_data).await.is_err() {
+                if encode_tx.send(prev.frame_data).await.is_err() {
                     log::error!("[EXPORT] Encode channel closed unexpectedly");
                     return Ok(ExportLoopDirective::Stop);
                 }
@@ -1314,12 +1350,7 @@ async fn export_video_gpu_once(
         }
 
         // Submit readback copy command (non-blocking — GPU will execute asynchronously)
-        renderer.submit_readback(
-            output_texture,
-            &staging_buffers[loop_state.buf_idx],
-            composition_w,
-            composition_h,
-        );
+        rgba_to_nv12.submit_readback(&staging_buffers[loop_state.buf_idx]);
 
         loop_state
             .timing
@@ -1328,15 +1359,13 @@ async fn export_video_gpu_once(
         // === CPU phase: process frame N-2 (pending_cpu) while GPU works on frame N ===
         if let Some(mut prev) = loop_state.pending_cpu.take() {
             let t_cpu_start = std::time::Instant::now();
-            if !prev.skip_cursor_composite {
-                apply_cpu_compositing(&mut prev, cpu_ctx);
-            }
+            apply_cpu_compositing_for_format(&mut prev, cpu_ctx, encoder_input_format);
             loop_state
                 .timing
                 .add_cpu_us(t_cpu_start.elapsed().as_micros() as u64);
 
             let t_encode_start = std::time::Instant::now();
-            if encode_tx.send(prev.rgba_data).await.is_err() {
+            if encode_tx.send(prev.frame_data).await.is_err() {
                 log::error!("[EXPORT] Encode channel closed unexpectedly");
                 return Ok(ExportLoopDirective::Stop);
             }
@@ -1390,9 +1419,8 @@ async fn export_video_gpu_once(
     }
 
     // Drain pipeline: up to 3 frames may still be in-flight.
-    // pending_cpu: readback done, needs CPU composite + encode
-    // pending_readback_old: needs complete_readback + CPU composite + encode
-    // pending_readback_new: needs complete_readback + CPU composite + encode
+    // pending_cpu: readback done, needs optional CPU fallback + encode
+    // pending_readback_old/new: need readback completion + optional fallback + encode
     let ExportRenderLoopContext {
         loop_state,
         recycled_frame_rx,
@@ -1402,19 +1430,12 @@ async fn export_video_gpu_once(
         loop_state,
         job_runner.should_drain_after_loop(is_export_cancelled(&job_id)),
         |staging_buf_idx| {
-            let frame = take_recycled_frame(recycled_frame_rx, expected_rgba_frame_size);
-            renderer.complete_readback_into(
-                &staging_buffers[staging_buf_idx],
-                composition_w,
-                composition_h,
-                frame,
-            )
+            let frame = take_recycled_frame(recycled_frame_rx, expected_frame_size);
+            rgba_to_nv12.complete_readback_into(&staging_buffers[staging_buf_idx], frame)
         },
         |mut cpu_work| async {
-            if !cpu_work.skip_cursor_composite {
-                apply_cpu_compositing(&mut cpu_work, &cpu_ctx);
-            }
-            let _ = encode_tx.send(cpu_work.rgba_data).await;
+            apply_cpu_compositing_for_format(&mut cpu_work, &cpu_ctx, encoder_input_format);
+            let _ = encode_tx.send(cpu_work.frame_data).await;
         },
     )
     .await;

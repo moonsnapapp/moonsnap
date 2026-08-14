@@ -558,6 +558,22 @@ pub fn build_audio_input_args(request: &AudioInputBuildRequest) -> (Vec<String>,
     (args, audio_inputs)
 }
 
+/// Raw pixel layout sent to FFmpeg over stdin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RawVideoPixelFormat {
+    Rgba,
+    Nv12,
+}
+
+impl RawVideoPixelFormat {
+    pub const fn ffmpeg_name(self) -> &'static str {
+        match self {
+            Self::Rgba => "rgba",
+            Self::Nv12 => "nv12",
+        }
+    }
+}
+
 /// Request payload for building complete FFmpeg encoder args.
 #[derive(Debug, Clone)]
 pub struct EncoderArgsBuildRequest {
@@ -567,6 +583,7 @@ pub struct EncoderArgsBuildRequest {
     pub output_path: String,
     pub format: ExportFormat,
     pub quality: u32,
+    pub input_pixel_format: RawVideoPixelFormat,
     pub mp4_encoder_config: Option<EncoderConfig>,
     pub audio_input_request: AudioInputBuildRequest,
     pub source_audio_segments: Vec<AudioSegment>,
@@ -576,18 +593,32 @@ pub struct EncoderArgsBuildRequest {
 pub fn build_encoder_args(request: &EncoderArgsBuildRequest) -> Result<Vec<String>, String> {
     let mut args = vec![
         "-y".to_string(),
-        // Raw RGBA input from stdin.
+        // Raw GPU-composited frames from stdin.
         "-f".to_string(),
         "rawvideo".to_string(),
         "-pix_fmt".to_string(),
-        "rgba".to_string(),
+        request.input_pixel_format.ffmpeg_name().to_string(),
         "-s".to_string(),
         format!("{}x{}", request.width, request.height),
         "-r".to_string(),
         request.fps.to_string(),
-        "-i".to_string(),
-        "-".to_string(),
     ];
+    if matches!(request.input_pixel_format, RawVideoPixelFormat::Nv12) {
+        // The GPU has already applied the BT.709 limited-range RGB conversion.
+        // Mark the raw input so any subsequent FFmpeg format conversion (GIF,
+        // WebM, software codecs) does not guess BT.601 or full range.
+        args.extend([
+            "-color_range".to_string(),
+            "tv".to_string(),
+            "-colorspace".to_string(),
+            "bt709".to_string(),
+            "-color_primaries".to_string(),
+            "bt709".to_string(),
+            "-color_trc".to_string(),
+            "bt709".to_string(),
+        ]);
+    }
+    args.extend(["-i".to_string(), "-".to_string()]);
 
     let (audio_input_args, audio_inputs) = build_audio_input_args(&request.audio_input_request);
     args.extend(audio_input_args);
@@ -942,6 +973,7 @@ mod tests {
             output_path: "out.mp4".to_string(),
             format: ExportFormat::Mp4,
             quality: 80,
+            input_pixel_format: RawVideoPixelFormat::Rgba,
             mp4_encoder_config: None,
             audio_input_request: AudioInputBuildRequest::default(),
             source_audio_segments: Vec::new(),
@@ -959,6 +991,7 @@ mod tests {
             output_path: "out.webm".to_string(),
             format: ExportFormat::Webm,
             quality: 70,
+            input_pixel_format: RawVideoPixelFormat::Nv12,
             mp4_encoder_config: None,
             audio_input_request: AudioInputBuildRequest {
                 start_input_index: 1,
@@ -983,6 +1016,8 @@ mod tests {
         assert!(args.contains(&"-filter_complex".to_string()));
         assert!(args.contains(&"[aout]".to_string()));
         assert!(args.contains(&"libopus".to_string()));
+        assert!(args.windows(2).any(|pair| pair == ["-pix_fmt", "nv12"]));
+        assert!(args.windows(2).any(|pair| pair == ["-colorspace", "bt709"]));
         assert_eq!(args.last().map(String::as_str), Some("out.webm"));
     }
 

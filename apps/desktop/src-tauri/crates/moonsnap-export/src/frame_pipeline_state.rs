@@ -10,7 +10,8 @@ use crate::timing::FrameTimingAccumulator;
 /// Per-frame state for deferred CPU compositing (double-buffer pipeline).
 #[derive(Debug)]
 pub struct PendingCpuWork {
-    pub rgba_data: Vec<u8>,
+    /// Packed encoder input bytes (for example RGBA or NV12).
+    pub frame_data: Vec<u8>,
     pub skip_cursor_composite: bool,
     pub camera_only_opacity: f64,
     pub source_time_ms: u64,
@@ -101,9 +102,9 @@ impl ExportLoopState {
             return false;
         };
 
-        let rgba_data = complete_readback(oldest_rb.staging_buf_idx).await;
+        let frame_data = complete_readback(oldest_rb.staging_buf_idx).await;
         self.pending_cpu = Some(PendingCpuWork {
-            rgba_data,
+            frame_data,
             skip_cursor_composite: oldest_rb.skip_cursor_composite,
             camera_only_opacity: oldest_rb.camera_only_opacity,
             source_time_ms: oldest_rb.source_time_ms,
@@ -135,9 +136,9 @@ impl ExportLoopState {
             .into_iter()
             .flatten()
         {
-            let rgba_data = complete_readback(rb.staging_buf_idx).await;
+            let frame_data = complete_readback(rb.staging_buf_idx).await;
             out.push(PendingCpuWork {
-                rgba_data,
+                frame_data,
                 skip_cursor_composite: rb.skip_cursor_composite,
                 camera_only_opacity: rb.camera_only_opacity,
                 source_time_ms: rb.source_time_ms,
@@ -202,7 +203,7 @@ mod tests {
 
             assert!(promoted);
             let cpu = state.pending_cpu.take().expect("pending cpu work");
-            assert_eq!(cpu.rgba_data[0], 0);
+            assert_eq!(cpu.frame_data[0], 0);
             assert!(!cpu.skip_cursor_composite);
             assert!((cpu.camera_only_opacity - 0.1).abs() < f64::EPSILON);
             assert_eq!(cpu.source_time_ms, 100);
@@ -218,7 +219,7 @@ mod tests {
         runtime.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
             state.pending_cpu = Some(PendingCpuWork {
-                rgba_data: vec![42],
+                frame_data: vec![42],
                 skip_cursor_composite: true,
                 camera_only_opacity: 0.0,
                 source_time_ms: 0,
@@ -234,11 +235,11 @@ mod tests {
                 .await;
 
             assert_eq!(drained.len(), 3);
-            assert_eq!(drained[0].rgba_data, vec![42]);
+            assert_eq!(drained[0].frame_data, vec![42]);
             assert!(drained[0].skip_cursor_composite);
-            assert_eq!(drained[1].rgba_data, vec![0]);
+            assert_eq!(drained[1].frame_data, vec![0]);
             assert!(!drained[1].skip_cursor_composite);
-            assert_eq!(drained[2].rgba_data, vec![1]);
+            assert_eq!(drained[2].frame_data, vec![1]);
             assert!(drained[2].skip_cursor_composite);
             assert!(state.pending_cpu.is_none());
             assert!(state.pending_readback_old.is_none());
