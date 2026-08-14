@@ -9,6 +9,31 @@ use tokio::task::JoinHandle;
 /// 8 frames provides good overlap and absorbs decode timing jitter.
 pub const PIPELINE_BUFFER_SIZE: usize = 8;
 
+/// Channel endpoints and worker handle for the asynchronous encode stage.
+pub type EncodePipeline = (
+    mpsc::Sender<Vec<u8>>,
+    mpsc::UnboundedReceiver<Vec<u8>>,
+    JoinHandle<Result<(), String>>,
+);
+
+/// Take an allocation returned by the encoder, or allocate the first buffer
+/// needed while the pipeline is warming up.
+pub fn take_recycled_frame(
+    recycle_rx: &mut mpsc::UnboundedReceiver<Vec<u8>>,
+    required_capacity: usize,
+) -> Vec<u8> {
+    match recycle_rx.try_recv() {
+        Ok(mut frame) => {
+            frame.clear();
+            if frame.capacity() < required_capacity {
+                frame.reserve(required_capacity);
+            }
+            frame
+        },
+        Err(_) => Vec::with_capacity(required_capacity),
+    }
+}
+
 /// Bundle of decoded frames for a single frame index.
 #[derive(Debug, Clone)]
 pub struct DecodedFrameBundle<TFrame> {
@@ -82,22 +107,26 @@ where
 }
 
 /// Spawn an encode task that writes rendered frames through `write_frame`.
-pub fn spawn_encode_task<WriteFrame>(
-    mut write_frame: WriteFrame,
-) -> (mpsc::Sender<Vec<u8>>, JoinHandle<Result<(), String>>)
+pub fn spawn_encode_task<WriteFrame>(mut write_frame: WriteFrame) -> EncodePipeline
 where
     WriteFrame: FnMut(&[u8]) -> Result<(), String> + Send + 'static,
 {
     let (tx, mut rx) = mpsc::channel::<Vec<u8>>(PIPELINE_BUFFER_SIZE);
+    let (recycle_tx, recycle_rx) = mpsc::unbounded_channel::<Vec<u8>>();
 
     let handle = tokio::task::spawn_blocking(move || {
         let mut frame_count = 0u32;
 
-        while let Some(rgba_data) = rx.blocking_recv() {
+        while let Some(mut rgba_data) = rx.blocking_recv() {
             if let Err(e) = write_frame(&rgba_data) {
                 log::error!("[PIPELINE] Encode write error: {}", e);
                 return Err(e);
             }
+            // Return the allocation to the render/readback stage. At 4K each
+            // frame is ~32 MiB, so retaining capacity avoids a large heap
+            // allocation and free on every encoded frame.
+            rgba_data.clear();
+            let _ = recycle_tx.send(rgba_data);
             frame_count += 1;
         }
 
@@ -105,7 +134,7 @@ where
         Ok(())
     });
 
-    (tx, handle)
+    (tx, recycle_rx, handle)
 }
 
 #[cfg(test)]
@@ -143,7 +172,7 @@ mod tests {
             let written = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
             let written_clone = written.clone();
 
-            let (tx, handle) = spawn_encode_task(move |frame| {
+            let (tx, mut recycle_rx, handle) = spawn_encode_task(move |frame| {
                 written_clone.lock().unwrap().push(frame.to_vec());
                 Ok(())
             });
@@ -157,6 +186,31 @@ mod tests {
                 written.lock().unwrap().clone(),
                 vec![vec![1, 2, 3], vec![4, 5]]
             );
+
+            let mut recycled = [
+                recycle_rx.try_recv().unwrap(),
+                recycle_rx.try_recv().unwrap(),
+            ];
+            recycled.sort_by_key(Vec::capacity);
+            assert!(recycled.iter().all(Vec::is_empty));
+            assert!(recycled[0].capacity() >= 2);
+            assert!(recycled[1].capacity() >= 3);
         });
+    }
+
+    #[test]
+    fn recycled_frame_retains_and_grows_encoder_allocation() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let mut frame = Vec::with_capacity(16);
+        frame.extend_from_slice(&[1, 2, 3]);
+        tx.send(frame).unwrap();
+
+        let reused = take_recycled_frame(&mut rx, 32);
+        assert!(reused.is_empty());
+        assert!(reused.capacity() >= 32);
+
+        let fresh = take_recycled_frame(&mut rx, 24);
+        assert!(fresh.is_empty());
+        assert!(fresh.capacity() >= 24);
     }
 }

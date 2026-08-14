@@ -38,11 +38,12 @@ use windows::{
                     DXGI_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM,
                     DXGI_SAMPLE_DESC,
                 },
-                IDXGIDevice, DXGI_ERROR_UNSUPPORTED,
+                IDXGIDevice, IDXGISurface, DXGI_ERROR_UNSUPPORTED,
             },
         },
         System::WinRT::Direct3D11::{
-            CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
+            CreateDirect3D11DeviceFromDXGIDevice, CreateDirect3D11SurfaceFromDXGISurface,
+            IDirect3DDxgiInterfaceAccess,
         },
     },
 };
@@ -77,6 +78,74 @@ struct PooledStagingTexture {
     texture: ID3D11Texture2D,
     width: u32,
     height: u32,
+}
+
+struct CropTexturePool {
+    textures: Mutex<Vec<ID3D11Texture2D>>,
+    d3d_device: ID3D11Device,
+    desc: D3D11_TEXTURE2D_DESC,
+}
+
+impl CropTexturePool {
+    fn new(d3d_device: ID3D11Device, desc: D3D11_TEXTURE2D_DESC) -> Self {
+        Self {
+            textures: Mutex::new(Vec::new()),
+            d3d_device,
+            desc,
+        }
+    }
+
+    fn acquire(self: &Arc<Self>) -> windows::core::Result<CropTextureLease> {
+        if let Some(texture) = self
+            .textures
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .pop()
+        {
+            return Ok(CropTextureLease {
+                texture: Some(texture),
+                pool: Arc::clone(self),
+            });
+        }
+
+        let mut texture = None;
+        unsafe {
+            self.d3d_device
+                .CreateTexture2D(&self.desc, None, Some(&mut texture))?;
+        }
+
+        Ok(CropTextureLease {
+            texture: Some(
+                texture.expect("CreateTexture2D returned success without populating the out-param"),
+            ),
+            pool: Arc::clone(self),
+        })
+    }
+}
+
+struct CropTextureLease {
+    texture: Option<ID3D11Texture2D>,
+    pool: Arc<CropTexturePool>,
+}
+
+impl CropTextureLease {
+    fn texture(&self) -> &ID3D11Texture2D {
+        self.texture
+            .as_ref()
+            .expect("crop texture lease was already returned")
+    }
+}
+
+impl Drop for CropTextureLease {
+    fn drop(&mut self) {
+        if let Some(texture) = self.texture.take() {
+            self.pool
+                .textures
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(texture);
+        }
+    }
 }
 
 pub struct StagingTexturePool {
@@ -412,14 +481,8 @@ impl Capturer {
                     MiscFlags: 0,
                 };
 
-                let mut texture = None;
-                unsafe { d3d_device.CreateTexture2D(&desc, None, Some(&mut texture)) }
-                    .map_err(NewCapturerError::CropTexture)?;
-
                 Ok::<_, NewCapturerError>((
-                    texture.expect(
-                        "CreateTexture2D returned success without populating the out-param",
-                    ),
+                    Arc::new(CropTexturePool::new(d3d_device.clone(), desc)),
                     crop,
                 ))
             })
@@ -449,10 +512,11 @@ impl Capturer {
                         let dxgi_interface = surface.cast::<IDirect3DDxgiInterfaceAccess>()?;
                         let texture = unsafe { dxgi_interface.GetInterface::<ID3D11Texture2D>() }?;
 
-                        let frame = if let Some((cropped_texture, crop)) = crop_data.clone() {
+                        let frame = if let Some((crop_texture_pool, crop)) = crop_data.clone() {
+                            let crop_texture = crop_texture_pool.acquire()?;
                             unsafe {
                                 d3d_context.CopySubresourceRegion(
-                                    &cropped_texture,
+                                    crop_texture.texture(),
                                     0,
                                     0,
                                     0,
@@ -461,6 +525,10 @@ impl Capturer {
                                     0,
                                     Some(&crop),
                                 );
+                                // The cropped texture is consumed asynchronously by
+                                // Media Foundation on another thread. Submit the copy
+                                // now without waiting for GPU completion.
+                                d3d_context.Flush();
                             }
 
                             Frame {
@@ -468,7 +536,8 @@ impl Capturer {
                                 height: crop.bottom - crop.top,
                                 pixel_format: settings.pixel_format,
                                 inner: frame,
-                                texture: cropped_texture,
+                                texture: crop_texture.texture().clone(),
+                                crop_texture_lease: Some(crop_texture),
                                 d3d_context: d3d_context.clone(),
                                 d3d_device: d3d_device.clone(),
                                 staging_pool: staging_pool.clone(),
@@ -480,6 +549,7 @@ impl Capturer {
                                 pixel_format: settings.pixel_format,
                                 inner: frame,
                                 texture,
+                                crop_texture_lease: None,
                                 d3d_context: d3d_context.clone(),
                                 d3d_device: d3d_device.clone(),
                                 staging_pool: staging_pool.clone(),
@@ -563,9 +633,27 @@ pub struct Frame {
     pixel_format: PixelFormat,
     inner: Direct3D11CaptureFrame,
     texture: ID3D11Texture2D,
+    crop_texture_lease: Option<CropTextureLease>,
     d3d_device: ID3D11Device,
     d3d_context: ID3D11DeviceContext,
     staging_pool: Arc<StagingTexturePool>,
+}
+
+/// Owns a capture surface and any backing texture lease until the consumer is
+/// finished with the corresponding media sample.
+pub struct FrameSurface {
+    surface: windows::Graphics::DirectX::Direct3D11::IDirect3DSurface,
+    _capture_frame: Direct3D11CaptureFrame,
+    _crop_texture_lease: Option<CropTextureLease>,
+}
+
+#[allow(clippy::non_send_fields_in_send_ty)]
+unsafe impl Send for FrameSurface {}
+
+impl FrameSurface {
+    pub fn as_raw(&self) -> *mut std::ffi::c_void {
+        self.surface.as_raw()
+    }
 }
 
 impl std::fmt::Debug for Frame {
@@ -596,6 +684,30 @@ impl Frame {
 
     pub fn texture(&self) -> &ID3D11Texture2D {
         &self.texture
+    }
+
+    /// Wrap the frame's effective texture as a WinRT Direct3D surface.
+    ///
+    /// For cropped capture this intentionally wraps the GPU-cropped texture,
+    /// rather than the full-size surface owned by the original WGC frame.
+    pub fn surface(
+        &self,
+    ) -> windows::core::Result<windows::Graphics::DirectX::Direct3D11::IDirect3DSurface> {
+        let dxgi_surface: IDXGISurface = self.texture.cast()?;
+        let inspectable = unsafe { CreateDirect3D11SurfaceFromDXGISurface(&dxgi_surface)? };
+        inspectable.cast()
+    }
+
+    /// Transfer ownership of this capture frame into a surface lifetime token.
+    pub fn into_surface_frame(
+        self,
+        surface: windows::Graphics::DirectX::Direct3D11::IDirect3DSurface,
+    ) -> FrameSurface {
+        FrameSurface {
+            surface,
+            _capture_frame: self.inner,
+            _crop_texture_lease: self.crop_texture_lease,
+        }
     }
 
     pub fn d3d_device(&self) -> &ID3D11Device {

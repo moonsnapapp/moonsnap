@@ -12,7 +12,9 @@ use std::time::Duration;
 use super::super::project_file::{create_video_project_file, CreateVideoProjectRequest};
 use crossbeam_channel::Receiver;
 use moonsnap_capture::audio_multitrack::MultiTrackAudioRecorder;
-use moonsnap_capture::frame_buffer::FrameBufferPool;
+use moonsnap_capture::capture_source::CapturedFramePayload;
+use moonsnap_capture::d3d_capture::FrameDelivery;
+use moonsnap_capture::frame_buffer::FrameRowOrder;
 use moonsnap_capture::recorder_helpers::{
     get_window_rect, make_video_faststart, mux_audio_to_video,
 };
@@ -90,6 +92,9 @@ pub fn run_video_capture(
             &capture_plan,
             settings.fps,
             bake_cursor,
+            FrameDelivery::Direct3DSurface {
+                cpu_fallback_row_order: FrameRowOrder::BottomUp,
+            },
         )?;
 
     let first_frame_dims = first_frame.as_ref().map(|(w, h, _)| (*w, *h));
@@ -98,6 +103,7 @@ pub fn run_video_capture(
         first_frame_dims,
         (capture_source.width(), capture_source.height()),
     );
+    drop(first_frame);
 
     let bitrate = settings.calculate_bitrate(width, height);
     let max_duration = settings
@@ -127,6 +133,9 @@ pub fn run_video_capture(
         &screen_video_path,
     )
     .map_err(|e| format!("Failed to create encoder: {:?}", e))?;
+    log::info!(
+        "[RECORDING] Direct D3D11 surface encoding active; CPU readback fallback remains enabled"
+    );
 
     // === SHARED CONTROL FLAGS ===
     let should_stop = Arc::new(AtomicBool::new(false));
@@ -136,7 +145,7 @@ pub fn run_video_capture(
     // and rendered by the video editor/exporter - not composited during recording.
 
     // === WEBCAM ENCODER SETUP (Feed-based) ===
-    // Uses the camera feed subscription system for zero-copy frame sharing.
+    // Uses the camera feed subscription system for clone-free Arc frame sharing.
     let device_index = get_webcam_settings().map(|s| s.device_index).unwrap_or(0);
     let webcam_encoder: Option<FeedWebcamEncoder> =
         moonsnap_capture::recorder_webcam_lifecycle::maybe_start_webcam_encoder(
@@ -198,9 +207,6 @@ pub fn run_video_capture(
             log::warn!("Failed to start multi-track audio: {}", e);
         }
     }
-
-    // Pre-allocate frame buffers to avoid per-frame allocations
-    let mut buffer_pool = FrameBufferPool::new(width, height);
 
     // Recording loop variables
     let frame_duration = Duration::from_secs_f64(1.0 / settings.fps as f64);
@@ -286,7 +292,7 @@ pub fn run_video_capture(
         |timeout_ms| {
             capture_source.get_frame(timeout_ms).map(|f| {
                 moonsnap_capture::recorder_video_loop::VideoLoopFrame {
-                    data: f.data,
+                    payload: f.payload,
                     hardware_timestamp_100ns: f.timestamp_100ns,
                 }
             })
@@ -300,19 +306,35 @@ pub fn run_video_capture(
             );
         },
         |frame, actual_elapsed| {
-            // Copy frame data to buffer
-            let len = frame.data.len().min(buffer_pool.frame_size);
-            buffer_pool.frame_buffer[..len].copy_from_slice(&frame.data[..len]);
-
-            // Flip vertically using pooled buffer (both DXGI and WGC return top-down, encoder expects bottom-up)
-            let flipped_data = buffer_pool.flip_vertical(width, height);
-
             // Get video timestamp using Instant-based timing (same as cursor)
             // This ensures video and cursor timestamps are in the same time domain.
             let video_timestamp = (actual_elapsed.as_micros() * 10) as i64;
 
-            // Send video frame to encoder
-            let _ = encoder.send_frame_buffer(flipped_data, video_timestamp);
+            match frame.payload {
+                CapturedFramePayload::Direct3DSurface(surface) => {
+                    let surface_ptr = surface.as_raw();
+                    // SAFETY: `surface` owns a valid IDirect3DSurface reference for
+                    // this call. The encoder clones that COM reference and retains
+                    // the capture/texture lease until the sample is processed.
+                    unsafe {
+                        encoder.send_frame_surface_raw(
+                            surface_ptr,
+                            video_timestamp,
+                            Box::new(surface),
+                        )
+                    }
+                    .map_err(|error| {
+                        format!("Failed to submit Direct3D frame to encoder: {error:?}")
+                    })?;
+                },
+                CapturedFramePayload::CpuBuffer(data) => {
+                    encoder
+                        .send_frame_buffer(&data, video_timestamp)
+                        .map_err(|error| {
+                            format!("Failed to submit CPU fallback frame to encoder: {error:?}")
+                        })?;
+                },
+            }
             Ok(())
         },
         |state| emit_state_change(app, &state),
@@ -327,12 +349,15 @@ pub fn run_video_capture(
         .as_ref()
         .map(|e| e.frames_written())
         .unwrap_or(0);
+    let capture_stats = capture_source.stats();
     log::debug!(
-        "[RECORDING] Complete: {:.2}s, {} frames ({:.1} fps), webcam: {} frames",
+        "[RECORDING] Complete: {:.2}s, {} frames ({:.1} fps), webcam: {} frames, channel_drops: {}, cpu_surface_fallbacks: {}",
         recording_duration.as_secs_f64(),
         frame_count,
         frame_count as f64 / recording_duration.as_secs_f64(),
-        webcam_frames
+        webcam_frames,
+        capture_stats.dropped_channel_full,
+        capture_stats.cpu_surface_fallbacks,
     );
 
     // Check if recording was cancelled

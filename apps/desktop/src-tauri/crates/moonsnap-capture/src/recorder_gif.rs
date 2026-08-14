@@ -8,6 +8,9 @@ use std::time::{Duration, Instant};
 
 use crossbeam_channel::Receiver;
 
+use crate::capture_source::CapturedFramePayload;
+use crate::d3d_capture::FrameDelivery;
+use crate::frame_buffer::FrameRowOrder;
 use crate::gif_encoder::GifRecorder;
 use crate::recorder_loop_control::{handle_loop_control, LoopControl, PauseState};
 use crate::state::{RecorderCommand, RecordingProgress};
@@ -34,6 +37,9 @@ where
         &capture_plan,
         settings.fps,
         settings.include_cursor,
+        FrameDelivery::CpuBuffer {
+            row_order: FrameRowOrder::TopDown,
+        },
     )?;
     let first_frame_dims = first_frame.as_ref().map(|(w, h, _)| (*w, *h));
     let (width, height) = crate::recorder_video_capture::resolve_capture_dimensions(
@@ -99,7 +105,12 @@ where
 
         last_frame_time = Instant::now();
 
-        let final_data = frame.data;
+        let final_data = match frame.payload {
+            CapturedFramePayload::CpuBuffer(data) => data,
+            CapturedFramePayload::Direct3DSurface(_) => {
+                return Err("GIF capture received an unexpected GPU surface".to_string());
+            },
+        };
         let timestamp = elapsed.as_secs_f64();
         if let Ok(mut rec) = recorder.lock() {
             rec.add_frame(final_data, width, height, timestamp);

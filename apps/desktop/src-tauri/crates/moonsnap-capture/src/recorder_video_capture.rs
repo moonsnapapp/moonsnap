@@ -1,6 +1,7 @@
 //! Shared capture planning/opening helpers for video recording.
 
 use crate::capture_source::{CaptureSource, CapturedFrame};
+use crate::d3d_capture::FrameDelivery;
 use crate::recording_runtime::{find_scap_display_for_region, ScapDisplayBounds};
 use moonsnap_capture_types::recording::RecordingMode;
 
@@ -93,10 +94,11 @@ pub fn create_capture_source(
     plan: &CapturePlan,
     fps: u32,
     include_cursor: bool,
+    frame_delivery: FrameDelivery,
 ) -> Result<CaptureSourceInit, String> {
     if let Some(wid) = plan.window_id {
         log::debug!("[CAPTURE] Using Scap window capture for hwnd={}", wid);
-        let source = CaptureSource::new_window(wid, include_cursor)
+        let source = CaptureSource::new_window(wid, include_cursor, frame_delivery)
             .map_err(|e| format!("Failed to create Scap window capture: {}", e))?;
 
         let first_frame = source.wait_for_first_frame(1000);
@@ -117,6 +119,7 @@ pub fn create_capture_source(
             plan.monitor_offset,
             fps,
             include_cursor,
+            frame_delivery,
         )
         .map_err(|e| format!("Failed to create WGC region capture: {}", e))?;
 
@@ -127,7 +130,7 @@ pub fn create_capture_source(
             "[CAPTURE] Using Scap monitor capture, index={}",
             plan.monitor_index
         );
-        let source = CaptureSource::new_monitor(plan.monitor_index, include_cursor)
+        let source = CaptureSource::new_monitor(plan.monitor_index, include_cursor, frame_delivery)
             .map_err(|e| format!("Failed to create Scap capture: {}", e))?;
 
         let first_frame = source.wait_for_first_frame(1000);

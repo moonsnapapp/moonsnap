@@ -1,16 +1,13 @@
-//! Native camera frame with Media Foundation buffer.
+//! Shareable camera frame backed by owned bytes.
 //!
-//! This provides direct access to the camera frame data without intermediate copies,
-//! enabling efficient GPU upload for hardware encoding.
+//! Camera buffers are copied once at ingestion, then shared between preview and
+//! encoder consumers through `Arc` without additional full-frame clones.
 
 use moonsnap_camera_windows::{Frame, PixelFormat};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// A native camera frame with reference-counted buffer access.
-///
-/// Unlike the old SharedFrame which held decoded BGRA data, this keeps the
-/// native Media Foundation buffer for zero-copy GPU upload.
+/// A camera frame with reference-counted access to its owned byte buffer.
 #[derive(Clone)]
 pub struct NativeCameraFrame {
     /// The raw frame data from Media Foundation.

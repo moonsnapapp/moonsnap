@@ -17,8 +17,8 @@ use crate::state::{RecorderCommand, RecordingProgress};
 
 /// Raw frame payload returned by caller-provided frame acquisition callback.
 #[derive(Debug, Clone)]
-pub struct VideoLoopFrame {
-    pub data: Vec<u8>,
+pub struct VideoLoopFrame<Payload> {
+    pub payload: Payload,
     pub hardware_timestamp_100ns: i64,
 }
 
@@ -46,7 +46,7 @@ pub struct VideoCaptureLoopResult {
 }
 
 /// Run reusable MP4 capture loop orchestration.
-pub fn run_video_capture_loop<AcquireFrame, OnFirstFrame, OnFrame, EmitState>(
+pub fn run_video_capture_loop<Payload, AcquireFrame, OnFirstFrame, OnFrame, EmitState>(
     cfg: VideoCaptureLoopConfig<'_>,
     mut acquire_frame: AcquireFrame,
     mut on_first_frame: OnFirstFrame,
@@ -54,9 +54,9 @@ pub fn run_video_capture_loop<AcquireFrame, OnFirstFrame, OnFrame, EmitState>(
     mut emit_state: EmitState,
 ) -> Result<VideoCaptureLoopResult, String>
 where
-    AcquireFrame: FnMut(u64) -> Option<VideoLoopFrame>,
+    AcquireFrame: FnMut(u64) -> Option<VideoLoopFrame<Payload>>,
     OnFirstFrame: FnMut(u64, i64),
-    OnFrame: FnMut(VideoLoopFrame, Duration) -> Result<(), String>,
+    OnFrame: FnMut(VideoLoopFrame<Payload>, Duration) -> Result<(), String>,
     EmitState: FnMut(RecordingState),
 {
     let mut frame_count: u64 = 0;
@@ -160,7 +160,7 @@ mod tests {
             },
             |_| {
                 Some(VideoLoopFrame {
-                    data: vec![1, 2, 3, 4],
+                    payload: vec![1, 2, 3, 4],
                     hardware_timestamp_100ns: 1234,
                 })
             },
@@ -207,7 +207,7 @@ mod tests {
             },
             |_| {
                 Some(VideoLoopFrame {
-                    data: vec![1],
+                    payload: vec![1],
                     hardware_timestamp_100ns: 1,
                 })
             },
@@ -246,7 +246,7 @@ mod tests {
             },
             |_| {
                 Some(VideoLoopFrame {
-                    data: vec![1],
+                    payload: vec![1],
                     hardware_timestamp_100ns: 1,
                 })
             },

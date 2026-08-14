@@ -304,11 +304,28 @@ impl Renderer {
         width: u32,
         height: u32,
     ) -> Vec<u8> {
+        self.complete_readback_into(staging_buffer, width, height, Vec::new())
+            .await
+    }
+
+    /// Complete a submitted readback into a recyclable CPU allocation.
+    ///
+    /// The provided vector may be empty while retaining capacity from an
+    /// already-encoded frame. Reusing it avoids allocating and freeing one
+    /// full-resolution RGBA frame on every export iteration.
+    pub async fn complete_readback_into(
+        &self,
+        staging_buffer: &wgpu::Buffer,
+        width: u32,
+        height: u32,
+        mut result: Vec<u8>,
+    ) -> Vec<u8> {
         let bytes_per_row = 4 * width;
         let padded_bytes_per_row = (bytes_per_row + 255) & !255;
 
         if self.is_lost() {
-            return Vec::new();
+            result.clear();
+            return result;
         }
 
         let buffer_slice = staging_buffer.slice(..);
@@ -323,7 +340,8 @@ impl Renderer {
             Ok(_) => {},
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                 if self.is_lost() {
-                    return Vec::new();
+                    result.clear();
+                    return result;
                 }
                 // Buffer not ready yet (pipeline not fully primed) — block
                 let _ = self.device.poll(wgpu::PollType::Wait);
@@ -331,7 +349,8 @@ impl Renderer {
             },
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
                 if self.is_lost() {
-                    return Vec::new();
+                    result.clear();
+                    return result;
                 }
                 let _ = self.device.poll(wgpu::PollType::Wait);
             },
@@ -339,17 +358,18 @@ impl Renderer {
 
         let data = buffer_slice.get_mapped_range();
 
-        let result = if padded_bytes_per_row != bytes_per_row {
-            let mut result = Vec::with_capacity((bytes_per_row * height) as usize);
+        result.clear();
+        let frame_size = (bytes_per_row * height) as usize;
+        result.reserve(frame_size);
+        if padded_bytes_per_row != bytes_per_row {
             for row in 0..height {
                 let start = (row * padded_bytes_per_row) as usize;
                 let end = start + bytes_per_row as usize;
                 result.extend_from_slice(&data[start..end]);
             }
-            result
         } else {
-            data.to_vec()
-        };
+            result.extend_from_slice(&data);
+        }
 
         drop(data);
         staging_buffer.unmap();

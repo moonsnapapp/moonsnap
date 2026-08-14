@@ -8,21 +8,58 @@
 
 use scap_direct3d::{Capturer, Frame, PixelFormat, Settings};
 use scap_targets::Display;
+use std::ffi::c_void;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
-    mpsc::{self, Receiver},
+    atomic::{AtomicBool, AtomicU64, Ordering},
+    mpsc::{self, Receiver, TrySendError},
     Arc,
 };
 use std::time::Duration;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D11::D3D11_BOX;
 
+use crate::frame_buffer::{copy_bgra_rows, FrameRowOrder};
+
+/// A ref-counted Direct3D surface that can cross the capture callback boundary.
+pub struct Direct3DSurfaceFrame {
+    surface: scap_direct3d::FrameSurface,
+}
+
+impl Direct3DSurfaceFrame {
+    pub fn as_raw(&self) -> *mut c_void {
+        self.surface.as_raw()
+    }
+}
+
+/// The frame transport selected for a capture session.
+#[derive(Debug, Clone, Copy)]
+pub enum FrameDelivery {
+    /// Keep the frame on the GPU and fall back to mapped CPU rows only if the
+    /// WinRT surface wrapper cannot be created.
+    Direct3DSurface {
+        cpu_fallback_row_order: FrameRowOrder,
+    },
+    /// Always map and copy the frame into CPU-owned BGRA bytes.
+    CpuBuffer { row_order: FrameRowOrder },
+}
+
+pub enum D3DFramePayload {
+    Direct3DSurface(Direct3DSurfaceFrame),
+    CpuBuffer(Vec<u8>),
+}
+
 /// A captured video frame with metadata.
 pub struct D3DFrame {
-    pub data: Vec<u8>,
+    pub payload: D3DFramePayload,
     pub width: u32,
     pub height: u32,
     pub timestamp_100ns: i64,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct D3DCaptureStats {
+    pub dropped_channel_full: u64,
+    pub cpu_surface_fallbacks: u64,
 }
 
 /// Configuration for D3D capture.
@@ -31,6 +68,7 @@ pub struct D3DCaptureConfig {
     pub fps: u32,
     pub show_cursor: bool,
     pub crop: Option<(u32, u32, u32, u32)>, // (x, y, width, height)
+    pub frame_delivery: FrameDelivery,
 }
 
 /// D3D11 video capture using Windows Graphics Capture API.
@@ -39,6 +77,8 @@ pub struct D3DVideoCapture {
     stop_flag: Arc<AtomicBool>,
     width: u32,
     height: u32,
+    dropped_channel_full: Arc<AtomicU64>,
+    cpu_surface_fallbacks: Arc<AtomicU64>,
     _capturer: Option<Capturer>,
 }
 
@@ -128,6 +168,13 @@ impl D3DVideoCapture {
         let (frame_tx, frame_rx) = mpsc::sync_channel::<D3DFrame>(4);
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stop_flag_callback = stop_flag.clone();
+        let frame_delivery = config.frame_delivery;
+        let dropped_channel_full = Arc::new(AtomicU64::new(0));
+        let dropped_channel_full_callback = Arc::clone(&dropped_channel_full);
+        let cpu_surface_fallbacks = Arc::new(AtomicU64::new(0));
+        let cpu_surface_fallbacks_callback = Arc::clone(&cpu_surface_fallbacks);
+        let surface_fallback_logged = Arc::new(AtomicBool::new(false));
+        let surface_fallback_logged_callback = Arc::clone(&surface_fallback_logged);
 
         // Create capturer with frame callback
         let capturer = Capturer::new(
@@ -138,19 +185,79 @@ impl D3DVideoCapture {
                     return Ok(());
                 }
 
-                // Get frame buffer and copy data without stride
-                let buffer = frame.as_buffer()?;
-                let data = buffer.to_vec_no_stride();
+                let width = frame.width();
+                let height = frame.height();
+                let timestamp_100ns = frame.inner().SystemRelativeTime()?.Duration;
+
+                let payload = match frame_delivery {
+                    FrameDelivery::Direct3DSurface {
+                        cpu_fallback_row_order,
+                    } => match frame.surface() {
+                        Ok(surface) => {
+                            D3DFramePayload::Direct3DSurface(Direct3DSurfaceFrame {
+                                surface: frame.into_surface_frame(surface),
+                            })
+                        },
+                        Err(error) => {
+                            cpu_surface_fallbacks_callback.fetch_add(1, Ordering::Relaxed);
+                            if !surface_fallback_logged_callback.swap(true, Ordering::Relaxed) {
+                                log::warn!(
+                                    "[CAPTURE] Direct3D surface wrapping failed; using CPU fallback: {error}"
+                                );
+                            }
+                            let buffer = frame.as_buffer()?;
+                            let data = match copy_bgra_rows(
+                                buffer.data(),
+                                buffer.width(),
+                                buffer.height(),
+                                buffer.stride(),
+                                cpu_fallback_row_order,
+                            ) {
+                                Ok(data) => data,
+                                Err(error) => {
+                                    log::warn!("[CAPTURE] Dropping invalid mapped frame: {error}");
+                                    return Ok(());
+                                },
+                            };
+                            D3DFramePayload::CpuBuffer(data)
+                        },
+                    },
+                    FrameDelivery::CpuBuffer { row_order } => {
+                        let buffer = frame.as_buffer()?;
+                        let data = match copy_bgra_rows(
+                            buffer.data(),
+                            buffer.width(),
+                            buffer.height(),
+                            buffer.stride(),
+                            row_order,
+                        ) {
+                            Ok(data) => data,
+                            Err(error) => {
+                                log::warn!("[CAPTURE] Dropping invalid mapped frame: {error}");
+                                return Ok(());
+                            },
+                        };
+                        D3DFramePayload::CpuBuffer(data)
+                    },
+                };
 
                 let d3d_frame = D3DFrame {
-                    data,
-                    width: frame.width(),
-                    height: frame.height(),
-                    timestamp_100ns: frame.inner().SystemRelativeTime()?.Duration,
+                    payload,
+                    width,
+                    height,
+                    timestamp_100ns,
                 };
 
                 // Non-blocking send - drop frame if channel is full
-                let _ = frame_tx.try_send(d3d_frame);
+                match frame_tx.try_send(d3d_frame) {
+                    Ok(()) => {},
+                    Err(TrySendError::Full(_)) => {
+                        dropped_channel_full_callback.fetch_add(1, Ordering::Relaxed);
+                    },
+                    Err(TrySendError::Disconnected(_)) => {
+                        stop_flag_callback.store(true, Ordering::Relaxed);
+                    },
+                }
                 Ok(())
             },
             || {
@@ -166,6 +273,8 @@ impl D3DVideoCapture {
             stop_flag,
             width,
             height,
+            dropped_channel_full,
+            cpu_surface_fallbacks,
             _capturer: Some(capturer),
         })
     }
@@ -187,6 +296,9 @@ impl D3DVideoCapture {
             fps,
             show_cursor,
             crop: None,
+            frame_delivery: FrameDelivery::CpuBuffer {
+                row_order: FrameRowOrder::TopDown,
+            },
         })
     }
 
@@ -197,6 +309,9 @@ impl D3DVideoCapture {
             fps,
             show_cursor,
             crop: None,
+            frame_delivery: FrameDelivery::CpuBuffer {
+                row_order: FrameRowOrder::TopDown,
+            },
         })
     }
 
@@ -271,7 +386,7 @@ impl D3DVideoCapture {
                 let data = buffer.to_vec_no_stride();
 
                 let d3d_frame = D3DFrame {
-                    data,
+                    payload: D3DFramePayload::CpuBuffer(data),
                     width: frame.width(),
                     height: frame.height(),
                     timestamp_100ns: frame.inner().SystemRelativeTime()?.Duration,
@@ -293,6 +408,8 @@ impl D3DVideoCapture {
             stop_flag,
             width,
             height,
+            dropped_channel_full: Arc::new(AtomicU64::new(0)),
+            cpu_surface_fallbacks: Arc::new(AtomicU64::new(0)),
             _capturer: Some(capturer),
         })
     }
@@ -309,6 +426,9 @@ impl D3DVideoCapture {
             fps,
             show_cursor,
             crop: Some(crop),
+            frame_delivery: FrameDelivery::CpuBuffer {
+                row_order: FrameRowOrder::TopDown,
+            },
         })
     }
 
@@ -343,6 +463,13 @@ impl D3DVideoCapture {
     /// Get capture height.
     pub fn height(&self) -> u32 {
         self.height
+    }
+
+    pub fn stats(&self) -> D3DCaptureStats {
+        D3DCaptureStats {
+            dropped_channel_full: self.dropped_channel_full.load(Ordering::Relaxed),
+            cpu_surface_fallbacks: self.cpu_surface_fallbacks.load(Ordering::Relaxed),
+        }
     }
 
     /// Stop capturing.

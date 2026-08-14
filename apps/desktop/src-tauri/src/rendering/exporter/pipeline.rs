@@ -13,6 +13,8 @@ use crate::rendering::stream_decoder::StreamDecoder;
 use moonsnap_export::pipeline as shared_pipeline;
 use moonsnap_render::types::DecodedFrame;
 
+pub use shared_pipeline::take_recycled_frame;
+
 /// Bundle of decoded frames for a single frame index.
 pub type DecodedFrameBundle = shared_pipeline::DecodedFrameBundle<DecodedFrame>;
 
@@ -53,7 +55,7 @@ pub fn spawn_decode_task(
 pub fn spawn_encode_task(
     mut stdin: ChildStdin,
     expected_frame_size: usize,
-) -> (mpsc::Sender<Vec<u8>>, JoinHandle<Result<(), String>>) {
+) -> shared_pipeline::EncodePipeline {
     shared_pipeline::spawn_encode_task(move |rgba_data| {
         if rgba_data.len() != expected_frame_size {
             return Err(format!(

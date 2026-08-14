@@ -468,18 +468,18 @@ impl FeedWebcamEncoder {
         let mut stdin = child.stdin.take().ok_or("Failed to get FFmpeg stdin")?;
         let mut frame_count = 0u64;
 
-        // Write first frame
-        let first_data = if is_mjpeg {
-            // MJPEG: write raw JPEG bytes directly
-            first_frame.bytes().to_vec()
+        // Write first frame. MJPEG is already in FFmpeg's input format, so write
+        // the shared frame bytes directly instead of cloning the JPEG payload.
+        let first_write = if is_mjpeg {
+            stdin.write_all(first_frame.bytes())
         } else {
-            // Other: convert to BGRA
-            first_frame.to_bgra().ok_or_else(|| {
+            let first_data = first_frame.to_bgra().ok_or_else(|| {
                 format!("Failed to convert first frame (format={:?})", pixel_format)
-            })?
+            })?;
+            stdin.write_all(&first_data)
         };
 
-        if stdin.write_all(&first_data).is_ok() {
+        if first_write.is_ok() {
             frame_count += 1;
             frames_written.store(frame_count, Ordering::Relaxed);
         }
@@ -495,12 +495,13 @@ impl FeedWebcamEncoder {
             }
 
             if let Some(frame) = subscription.recv_timeout(std::time::Duration::from_millis(50)) {
-                let frame_data = if is_mjpeg {
-                    // MJPEG: write raw JPEG bytes directly (zero-copy path)
-                    frame.bytes().to_vec()
+                let write_result = if is_mjpeg {
+                    // The subscription's Arc keeps the bytes alive for the
+                    // duration of this synchronous write; no JPEG clone needed.
+                    stdin.write_all(frame.bytes())
                 } else {
                     // Other: convert to BGRA
-                    match frame.to_bgra() {
+                    let frame_data = match frame.to_bgra() {
                         Some(data) => data,
                         None => {
                             conversion_failures += 1;
@@ -512,11 +513,12 @@ impl FeedWebcamEncoder {
                             }
                             continue;
                         },
-                    }
+                    };
+                    stdin.write_all(&frame_data)
                 };
 
                 // Write frame data to FFmpeg
-                if let Err(e) = stdin.write_all(&frame_data) {
+                if let Err(e) = write_result {
                     log::error!("[FEED_ENCODER] Write error: {}", e);
                     break;
                 }

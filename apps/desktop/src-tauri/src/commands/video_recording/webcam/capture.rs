@@ -4,7 +4,7 @@
 //! - Single capture thread owns the hardware via Media Foundation
 //! - Channel-based frame distribution (flume) for encoder
 //! - SharedFrame buffer for preview (backward compatibility)
-//! - NativeCameraFrame for zero-copy GPU encoding path
+//! - NativeCameraFrame for copy-once, reference-counted frame sharing
 
 // Allow unused helpers - keeping for potential future use
 #![allow(dead_code)]
@@ -25,7 +25,7 @@ pub type FrameSender = flume::Sender<NativeCameraFrame>;
 /// Type alias for frame receiver (for encoder).
 pub type FrameReceiver = flume::Receiver<NativeCameraFrame>;
 
-/// A webcam frame with reference-counted pixel data for zero-copy sharing.
+/// A webcam frame with reference-counted pixel data for clone-free sharing.
 /// Used for preview and backward compatibility.
 #[allow(dead_code)]
 #[derive(Clone)]

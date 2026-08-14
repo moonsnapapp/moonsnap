@@ -20,6 +20,7 @@ members = [
     "crates/moonsnap-media",
     "crates/moonsnap-render",
     "crates/moonsnap-export",
+    "crates/windows-capture",
 ]
 resolver = "2"
 
@@ -140,7 +141,7 @@ ts-rs = { workspace = true }
 xcap = "0.8"
 
 # Screen capture - windows-capture for video recording and window capture
-windows-capture = "2.0.0-alpha.7"
+windows-capture = { path = "crates/windows-capture" }
 
 # Clean D3D capture infrastructure (ported from Cap)
 scap-direct3d = { path = "crates/scap-direct3d" }

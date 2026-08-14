@@ -2,12 +2,15 @@
 //!
 //! Uses D3D capture (scap-direct3d) for all capture types for reliable frame capture.
 
-use crate::d3d_capture::{D3DCaptureConfig, D3DFrame, D3DVideoCapture};
+use crate::d3d_capture::{
+    D3DCaptureConfig, D3DCaptureStats, D3DFrame, D3DFramePayload, D3DVideoCapture,
+    Direct3DSurfaceFrame, FrameDelivery,
+};
 use crate::timestamp::PerformanceCounterTimestamp;
 
 /// A captured video frame.
 pub struct CapturedFrame {
-    pub data: Vec<u8>,
+    pub payload: CapturedFramePayload,
     pub width: u32,
     pub height: u32,
     /// Timestamp in 100-nanosecond units since UNIX_EPOCH.
@@ -15,10 +18,20 @@ pub struct CapturedFrame {
     pub timestamp_100ns: i64,
 }
 
+pub enum CapturedFramePayload {
+    Direct3DSurface(Direct3DSurfaceFrame),
+    CpuBuffer(Vec<u8>),
+}
+
 impl From<D3DFrame> for CapturedFrame {
     fn from(f: D3DFrame) -> Self {
         CapturedFrame {
-            data: f.data,
+            payload: match f.payload {
+                D3DFramePayload::Direct3DSurface(surface) => {
+                    CapturedFramePayload::Direct3DSurface(surface)
+                },
+                D3DFramePayload::CpuBuffer(data) => CapturedFramePayload::CpuBuffer(data),
+            },
             width: f.width,
             height: f.height,
             timestamp_100ns: f.timestamp_100ns,
@@ -33,7 +46,11 @@ pub struct CaptureSource {
 
 impl CaptureSource {
     /// Create a capture source for a monitor (full monitor capture).
-    pub fn new_monitor(monitor_index: usize, include_cursor: bool) -> Result<Self, String> {
+    pub fn new_monitor(
+        monitor_index: usize,
+        include_cursor: bool,
+        frame_delivery: FrameDelivery,
+    ) -> Result<Self, String> {
         log::info!(
             "[CAPTURE] Creating D3D capture for monitor {} (cursor={})",
             monitor_index,
@@ -45,6 +62,7 @@ impl CaptureSource {
             fps: 60,
             show_cursor: include_cursor,
             crop: None,
+            frame_delivery,
         })?;
 
         d3d.start()?;
@@ -56,7 +74,11 @@ impl CaptureSource {
     ///
     /// Uses display capture + crop instead of WGC window capture to properly
     /// capture WebView2/transparent windows (WGC's CreateForWindow fails for these).
-    pub fn new_window(window_id: u32, include_cursor: bool) -> Result<Self, String> {
+    pub fn new_window(
+        window_id: u32,
+        include_cursor: bool,
+        frame_delivery: FrameDelivery,
+    ) -> Result<Self, String> {
         use windows::Win32::Foundation::HWND;
 
         log::info!(
@@ -132,6 +154,7 @@ impl CaptureSource {
             (mon_x, mon_y),
             60,
             include_cursor,
+            frame_delivery,
         )
     }
 
@@ -149,6 +172,7 @@ impl CaptureSource {
         monitor_offset: (i32, i32),
         fps: u32,
         include_cursor: bool,
+        frame_delivery: FrameDelivery,
     ) -> Result<Self, String> {
         log::info!(
             "[CAPTURE] Creating D3D capture for region on monitor {} (region={:?}, cursor={})",
@@ -168,6 +192,7 @@ impl CaptureSource {
             fps,
             show_cursor: include_cursor,
             crop: Some((rel_x, rel_y, w, h)),
+            frame_delivery,
         })?;
 
         d3d.start()?;
@@ -183,6 +208,10 @@ impl CaptureSource {
     /// Get the capture height.
     pub fn height(&self) -> u32 {
         self.d3d.height()
+    }
+
+    pub fn stats(&self) -> D3DCaptureStats {
+        self.d3d.stats()
     }
 
     /// Wait for first frame and get actual dimensions.

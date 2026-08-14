@@ -8,7 +8,7 @@
 mod ffmpeg;
 mod pipeline;
 
-use pipeline::{spawn_decode_task, spawn_encode_task};
+use pipeline::{spawn_decode_task, spawn_encode_task, take_recycled_frame};
 
 #[cfg(test)]
 mod tests;
@@ -246,6 +246,7 @@ struct CpuCompositeCtx<'a> {
 struct ExportRenderLoopContext<'a> {
     loop_state: ExportLoopState,
     compositor: &'a mut Compositor,
+    recycled_frame_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
 }
 
 fn build_annotation_overlay_segments(segments: &[AnnotationSegment]) -> Vec<TextSegment> {
@@ -746,7 +747,8 @@ async fn export_video_gpu_once(
         .checked_mul(out_h as usize)
         .and_then(|pixels| pixels.checked_mul(4))
         .ok_or_else(|| format!("Export dimensions are too large: {out_w}x{out_h}"))?;
-    let (encode_tx, encode_handle) = spawn_encode_task(stdin, expected_rgba_frame_size);
+    let (encode_tx, recycled_frame_rx, encode_handle) =
+        spawn_encode_task(stdin, expected_rgba_frame_size);
 
     // Create zoom interpolator
     let zoom_interpolator = ZoomInterpolator::new(&project.zoom);
@@ -889,6 +891,7 @@ async fn export_video_gpu_once(
     let mut render_ctx = ExportRenderLoopContext {
         loop_state: ExportLoopState::new(3, 30),
         compositor: &mut compositor,
+        recycled_frame_rx,
     };
     let app_ref = &app;
     let project_ref = &project;
@@ -944,6 +947,7 @@ async fn export_video_gpu_once(
         let prerendered_annotation_store = prerendered_annotation_store_ref;
         let cpu_ctx = cpu_ctx_ref;
         let encode_tx = encode_tx_ref;
+        let recycled_frame_rx = &mut ctx.recycled_frame_rx;
         loop_state
             .timing
             .add_decode_us(loop_state.t_decode_start.elapsed().as_micros() as u64);
@@ -956,10 +960,12 @@ async fn export_video_gpu_once(
         let t_readback_start = std::time::Instant::now();
         if loop_state
             .promote_oldest_readback_to_pending_cpu(|staging_buf_idx| {
-                renderer.complete_readback(
+                let frame = take_recycled_frame(recycled_frame_rx, expected_rgba_frame_size);
+                renderer.complete_readback_into(
                     &staging_buffers[staging_buf_idx],
                     composition_w,
                     composition_h,
+                    frame,
                 )
             })
             .await
@@ -1387,14 +1393,21 @@ async fn export_video_gpu_once(
     // pending_cpu: readback done, needs CPU composite + encode
     // pending_readback_old: needs complete_readback + CPU composite + encode
     // pending_readback_new: needs complete_readback + CPU composite + encode
+    let ExportRenderLoopContext {
+        loop_state,
+        recycled_frame_rx,
+        ..
+    } = &mut render_ctx;
     let _ = drain_pipeline_if_needed(
-        &mut render_ctx.loop_state,
+        loop_state,
         job_runner.should_drain_after_loop(is_export_cancelled(&job_id)),
         |staging_buf_idx| {
-            renderer.complete_readback(
+            let frame = take_recycled_frame(recycled_frame_rx, expected_rgba_frame_size);
+            renderer.complete_readback_into(
                 &staging_buffers[staging_buf_idx],
                 composition_w,
                 composition_h,
+                frame,
             )
         },
         |mut cpu_work| async {
@@ -1406,7 +1419,7 @@ async fn export_video_gpu_once(
     )
     .await;
 
-    let rendered_frames = render_ctx.loop_state.output_frame_count;
+    let rendered_frames = loop_state.output_frame_count;
     let dropped_frames = total_output_frames.saturating_sub(rendered_frames);
     if dropped_frames > 0 && !is_export_cancelled(&job_id) {
         log::warn!(

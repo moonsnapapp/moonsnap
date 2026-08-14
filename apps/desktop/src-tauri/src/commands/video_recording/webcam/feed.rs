@@ -279,7 +279,8 @@ impl CameraFeed {
                     let is_mjpeg =
                         raw_data.len() >= 2 && raw_data[0] == 0xFF && raw_data[1] == 0xD8;
 
-                    // Create NativeCameraFrame - zero-copy for MJPEG
+                    // Copy the camera payload once into shared frame storage.
+                    // MJPEG then remains compressed through the encoder pipe.
                     let native_frame = if is_mjpeg {
                         NativeCameraFrame::from_mjpeg(raw_data, width, height, frame_id)
                     } else {
