@@ -7,11 +7,11 @@ use moonsnap_render::ZoomState;
 
 use crate::timing::FrameTimingAccumulator;
 
-/// Per-frame state for deferred CPU compositing (double-buffer pipeline).
+/// Per-frame state produced after a deferred GPU readback completes.
 #[derive(Debug)]
-pub struct PendingCpuWork {
-    /// Packed encoder input bytes (for example RGBA or NV12).
-    pub frame_data: Vec<u8>,
+pub struct PendingFrameWork<TFrameData = Vec<u8>> {
+    /// Encoder payload produced when the GPU readback completes.
+    pub frame_data: TFrameData,
     pub skip_cursor_composite: bool,
     pub camera_only_opacity: f64,
     pub source_time_ms: u64,
@@ -32,9 +32,9 @@ pub struct PendingReadback {
 
 /// Mutable loop state for callback-driven export iteration.
 #[derive(Debug)]
-pub struct ExportLoopState {
+pub struct ExportLoopState<TFrameData = Vec<u8>> {
     pub output_frame_count: u32,
-    pub pending_cpu: Option<PendingCpuWork>,
+    pub pending_frame: Option<PendingFrameWork<TFrameData>>,
     pub pending_readback_old: Option<PendingReadback>,
     pub pending_readback_new: Option<PendingReadback>,
     pub buf_idx: usize,
@@ -43,13 +43,13 @@ pub struct ExportLoopState {
     staging_ring_len: usize,
 }
 
-impl ExportLoopState {
+impl<TFrameData> ExportLoopState<TFrameData> {
     /// Create loop state for a staging ring of fixed size.
     pub fn new(staging_ring_len: usize, timing_window_frames: usize) -> Self {
         let timing_window_frames = timing_window_frames.min(u32::MAX as usize) as u32;
         Self {
             output_frame_count: 0,
-            pending_cpu: None,
+            pending_frame: None,
             pending_readback_old: None,
             pending_readback_new: None,
             buf_idx: 0,
@@ -87,23 +87,23 @@ impl ExportLoopState {
         ]
     }
 
-    /// Promote the oldest queued readback into pending CPU work.
+    /// Promote the oldest queued readback into pending frame work.
     ///
     /// Returns `true` when a readback existed and was promoted.
-    pub async fn promote_oldest_readback_to_pending_cpu<F, Fut>(
+    pub async fn promote_oldest_readback_to_pending_frame<F, Fut>(
         &mut self,
         mut complete_readback: F,
     ) -> bool
     where
         F: FnMut(usize) -> Fut,
-        Fut: Future<Output = Vec<u8>>,
+        Fut: Future<Output = TFrameData>,
     {
         let Some(oldest_rb) = self.pending_readback_old.take() else {
             return false;
         };
 
         let frame_data = complete_readback(oldest_rb.staging_buf_idx).await;
-        self.pending_cpu = Some(PendingCpuWork {
+        self.pending_frame = Some(PendingFrameWork {
             frame_data,
             skip_cursor_composite: oldest_rb.skip_cursor_composite,
             camera_only_opacity: oldest_rb.camera_only_opacity,
@@ -114,21 +114,21 @@ impl ExportLoopState {
         true
     }
 
-    /// Collect all pending CPU work for the drain phase.
+    /// Collect all pending frame work for the drain phase.
     ///
-    /// Includes existing `pending_cpu` plus both queued readback slots.
-    pub async fn collect_drain_cpu_work<F, Fut>(
+    /// Includes existing `pending_frame` plus both queued readback slots.
+    pub async fn collect_drain_frame_work<F, Fut>(
         &mut self,
         mut complete_readback: F,
-    ) -> Vec<PendingCpuWork>
+    ) -> Vec<PendingFrameWork<TFrameData>>
     where
         F: FnMut(usize) -> Fut,
-        Fut: Future<Output = Vec<u8>>,
+        Fut: Future<Output = TFrameData>,
     {
         let mut out = Vec::new();
 
-        if let Some(cpu_work) = self.pending_cpu.take() {
-            out.push(cpu_work);
+        if let Some(frame_work) = self.pending_frame.take() {
+            out.push(frame_work);
         }
 
         for rb in self
@@ -137,7 +137,7 @@ impl ExportLoopState {
             .flatten()
         {
             let frame_data = complete_readback(rb.staging_buf_idx).await;
-            out.push(PendingCpuWork {
+            out.push(PendingFrameWork {
                 frame_data,
                 skip_cursor_composite: rb.skip_cursor_composite,
                 camera_only_opacity: rb.camera_only_opacity,
@@ -158,7 +158,7 @@ mod tests {
 
     #[test]
     fn enqueue_rotates_readback_slots() {
-        let mut state = ExportLoopState::new(3, 30);
+        let mut state = ExportLoopState::<Vec<u8>>::new(3, 30);
 
         state.enqueue_submitted_readback(false, 0.1, 100, ZoomState::identity());
         assert!(state.pending_readback_old.is_none());
@@ -174,7 +174,7 @@ mod tests {
 
     #[test]
     fn drain_take_clears_slots() {
-        let mut state = ExportLoopState::new(2, 30);
+        let mut state = ExportLoopState::<Vec<u8>>::new(2, 30);
         state.enqueue_submitted_readback(false, 0.1, 100, ZoomState::identity());
         state.output_frame_count = 1;
         state.enqueue_submitted_readback(true, 0.2, 200, ZoomState::identity());
@@ -187,7 +187,7 @@ mod tests {
     }
 
     #[test]
-    fn promote_oldest_readback_to_pending_cpu() {
+    fn promote_oldest_readback_to_pending_frame() {
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
@@ -196,29 +196,29 @@ mod tests {
             state.enqueue_submitted_readback(true, 0.2, 200, ZoomState::identity());
 
             let promoted = state
-                .promote_oldest_readback_to_pending_cpu(
+                .promote_oldest_readback_to_pending_frame(
                     |idx| async move { vec![idx as u8, 9, 9, 9] },
                 )
                 .await;
 
             assert!(promoted);
-            let cpu = state.pending_cpu.take().expect("pending cpu work");
-            assert_eq!(cpu.frame_data[0], 0);
-            assert!(!cpu.skip_cursor_composite);
-            assert!((cpu.camera_only_opacity - 0.1).abs() < f64::EPSILON);
-            assert_eq!(cpu.source_time_ms, 100);
-            assert_eq!(cpu.output_frame_idx, 0);
+            let frame = state.pending_frame.take().expect("pending frame work");
+            assert_eq!(frame.frame_data[0], 0);
+            assert!(!frame.skip_cursor_composite);
+            assert!((frame.camera_only_opacity - 0.1).abs() < f64::EPSILON);
+            assert_eq!(frame.source_time_ms, 100);
+            assert_eq!(frame.output_frame_idx, 0);
             assert!(state.pending_readback_old.is_none());
             assert!(state.pending_readback_new.is_some());
         });
     }
 
     #[test]
-    fn collect_drain_cpu_work_includes_pending_and_readbacks() {
+    fn collect_drain_frame_work_includes_pending_and_readbacks() {
         let runtime = Runtime::new().expect("tokio runtime");
         runtime.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
-            state.pending_cpu = Some(PendingCpuWork {
+            state.pending_frame = Some(PendingFrameWork {
                 frame_data: vec![42],
                 skip_cursor_composite: true,
                 camera_only_opacity: 0.0,
@@ -231,7 +231,7 @@ mod tests {
             state.enqueue_submitted_readback(true, 0.2, 200, ZoomState::identity());
 
             let drained = state
-                .collect_drain_cpu_work(|idx| async move { vec![idx as u8] })
+                .collect_drain_frame_work(|idx| async move { vec![idx as u8] })
                 .await;
 
             assert_eq!(drained.len(), 3);
@@ -241,7 +241,7 @@ mod tests {
             assert!(!drained[1].skip_cursor_composite);
             assert_eq!(drained[2].frame_data, vec![1]);
             assert!(drained[2].skip_cursor_composite);
-            assert!(state.pending_cpu.is_none());
+            assert!(state.pending_frame.is_none());
             assert!(state.pending_readback_old.is_none());
             assert!(state.pending_readback_new.is_none());
         });

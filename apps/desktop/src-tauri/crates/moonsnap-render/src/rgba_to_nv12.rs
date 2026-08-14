@@ -98,6 +98,11 @@ fn align_to_u32(value: u32) -> u32 {
     (value + 3) & !3
 }
 
+/// GPU storage-buffer row stride for packed NV12 bytes.
+pub fn nv12_padded_bytes_per_row(width: u32) -> u32 {
+    align_to_u32(width)
+}
+
 /// Compact NV12 byte count without GPU row padding.
 pub fn nv12_frame_size(width: u32, height: u32) -> usize {
     (width as usize)
@@ -259,11 +264,7 @@ impl RgbaToNv12Converter {
     }
 
     /// Complete a submitted readback into a recyclable compact NV12 vector.
-    pub async fn complete_readback_into(
-        &self,
-        staging_buffer: &wgpu::Buffer,
-        mut output: Vec<u8>,
-    ) -> Vec<u8> {
+    pub async fn map_readback(&self, staging_buffer: &wgpu::Buffer) -> Result<(), String> {
         let slice = staging_buffer.slice(..);
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         slice.map_async(wgpu::MapMode::Read, move |result| {
@@ -274,27 +275,29 @@ impl RgbaToNv12Converter {
             Ok(result) => result,
             Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
                 let _ = self.device.poll(wgpu::PollType::Wait);
-                match rx.await {
-                    Ok(result) => result,
-                    Err(error) => {
-                        log::error!("NV12 staging map callback closed: {error}");
-                        output.clear();
-                        return output;
-                    },
-                }
+                rx.await
+                    .map_err(|error| format!("NV12 staging map callback closed: {error}"))?
             },
             Err(tokio::sync::oneshot::error::TryRecvError::Closed) => {
-                log::error!("NV12 staging map callback closed before completion");
-                output.clear();
-                return output;
+                return Err("NV12 staging map callback closed before completion".to_string());
             },
         };
-        if let Err(error) = map_result {
-            log::error!("Failed to map NV12 staging buffer: {error}");
+        map_result.map_err(|error| format!("Failed to map NV12 staging buffer: {error}"))
+    }
+
+    /// Complete a submitted readback into a recyclable compact NV12 vector.
+    pub async fn complete_readback_into(
+        &self,
+        staging_buffer: &wgpu::Buffer,
+        mut output: Vec<u8>,
+    ) -> Vec<u8> {
+        if let Err(error) = self.map_readback(staging_buffer).await {
+            log::error!("{error}");
             output.clear();
             return output;
         }
 
+        let slice = staging_buffer.slice(..);
         let mapped = slice.get_mapped_range();
         output.clear();
         output.reserve(self.frame_size());

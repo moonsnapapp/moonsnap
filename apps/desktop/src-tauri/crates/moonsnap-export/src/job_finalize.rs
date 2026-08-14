@@ -7,7 +7,7 @@ use std::process::Child;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
 
-use crate::frame_pipeline_state::{ExportLoopState, PendingCpuWork};
+use crate::frame_pipeline_state::{ExportLoopState, PendingFrameWork};
 use crate::process_control::{ensure_process_success, take_child_stderr, ProcessFailure};
 
 /// Non-fatal pipeline task issue observed while finalizing export.
@@ -85,37 +85,38 @@ pub struct CompletedFinalizeSummary {
     pub file_size_bytes: u64,
 }
 
-/// Drain queued pipeline readbacks and process each pending CPU frame.
+/// Drain queued pipeline readbacks and process each pending frame payload.
 ///
 /// Returns the number of drained frames processed.
 pub async fn drain_pipeline_if_needed<
+    FrameData,
     CompleteReadback,
     CompleteReadbackFuture,
-    ProcessCpuWork,
-    ProcessCpuWorkFuture,
+    ProcessFrameWork,
+    ProcessFrameWorkFuture,
 >(
-    loop_state: &mut ExportLoopState,
+    loop_state: &mut ExportLoopState<FrameData>,
     should_drain: bool,
     mut complete_readback: CompleteReadback,
-    mut process_cpu_work: ProcessCpuWork,
+    mut process_frame_work: ProcessFrameWork,
 ) -> usize
 where
     CompleteReadback: FnMut(usize) -> CompleteReadbackFuture,
-    CompleteReadbackFuture: Future<Output = Vec<u8>>,
-    ProcessCpuWork: FnMut(PendingCpuWork) -> ProcessCpuWorkFuture,
-    ProcessCpuWorkFuture: Future<Output = ()>,
+    CompleteReadbackFuture: Future<Output = FrameData>,
+    ProcessFrameWork: FnMut(PendingFrameWork<FrameData>) -> ProcessFrameWorkFuture,
+    ProcessFrameWorkFuture: Future<Output = ()>,
 {
     if !should_drain {
         return 0;
     }
 
-    let drain_cpu_work = loop_state
-        .collect_drain_cpu_work(&mut complete_readback)
+    let drain_frame_work = loop_state
+        .collect_drain_frame_work(&mut complete_readback)
         .await;
-    let drained_count = drain_cpu_work.len();
+    let drained_count = drain_frame_work.len();
 
-    for cpu_work in drain_cpu_work {
-        process_cpu_work(cpu_work).await;
+    for frame_work in drain_frame_work {
+        process_frame_work(frame_work).await;
     }
 
     drained_count
@@ -204,7 +205,7 @@ pub async fn finalize_completed_export_with_decode_shutdown<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frame_pipeline_state::PendingCpuWork;
+    use crate::frame_pipeline_state::PendingFrameWork;
     use moonsnap_render::ZoomState;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
@@ -275,7 +276,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
-            state.pending_cpu = Some(PendingCpuWork {
+            state.pending_frame = Some(PendingFrameWork {
                 frame_data: vec![42],
                 skip_cursor_composite: true,
                 camera_only_opacity: 0.0,
@@ -294,10 +295,12 @@ mod tests {
                 &mut state,
                 true,
                 |idx| async move { vec![idx as u8] },
-                move |cpu_work| {
+                move |frame_work| {
                     let seen = Arc::clone(&seen_clone);
                     async move {
-                        seen.lock().expect("seen lock").push(cpu_work.frame_data[0]);
+                        seen.lock()
+                            .expect("seen lock")
+                            .push(frame_work.frame_data[0]);
                     }
                 },
             )
@@ -313,7 +316,7 @@ mod tests {
         let rt = tokio::runtime::Runtime::new().unwrap();
         rt.block_on(async {
             let mut state = ExportLoopState::new(3, 30);
-            state.pending_cpu = Some(PendingCpuWork {
+            state.pending_frame = Some(PendingFrameWork {
                 frame_data: vec![9],
                 skip_cursor_composite: false,
                 camera_only_opacity: 0.0,
@@ -326,12 +329,12 @@ mod tests {
                 &mut state,
                 false,
                 |_idx| async move { vec![0] },
-                |_cpu_work| async move {},
+                |_frame_work| async move {},
             )
             .await;
 
             assert_eq!(drained, 0);
-            assert!(state.pending_cpu.is_some());
+            assert!(state.pending_frame.is_some());
         });
     }
 

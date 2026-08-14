@@ -10,11 +10,27 @@ use moonsnap_domain::video_project::{
 };
 use moonsnap_export::frame_path_plan::can_use_nv12_fast_path;
 use moonsnap_render::cursor_overlay_layer::{CursorOverlayMotionBlur, CursorOverlayPrimitive};
-use moonsnap_render::rgba_to_nv12::RgbaToNv12Converter;
+use moonsnap_render::rgba_to_nv12::{nv12_padded_bytes_per_row, RgbaToNv12Converter};
 use moonsnap_render::types::{
     BackgroundStyle, BackgroundType, DecodedFrame, PixelFormat, RenderOptions, ZoomState,
 };
 use moonsnap_render::webcam_overlay::build_webcam_overlay;
+
+#[test]
+fn mapped_staging_wait_tracks_out_of_order_recycles() {
+    pollster::block_on(async {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut in_encoder = [true, true, false];
+        tx.send(1).expect("recycle buffer 1");
+        tx.send(0).expect("recycle target buffer 0");
+
+        super::wait_for_staging_buffer(0, &mut rx, &mut in_encoder)
+            .await
+            .expect("wait for mapped staging buffer");
+
+        assert_eq!(in_encoder, [false, false, false]);
+    });
+}
 
 #[test]
 fn builds_segmented_video_decode_plan_with_seek_inputs_speed_and_concat() {
@@ -707,7 +723,24 @@ fn test_gpu_rgba_to_nv12_conversion_preserves_bt709_layout_and_range() {
         .expect("NV12 converter");
         let staging = converter.create_staging_buffer();
         converter.submit_readback(&staging);
-        converter.complete_readback_into(&staging, Vec::new()).await
+        converter
+            .map_readback(&staging)
+            .await
+            .expect("map NV12 readback");
+        let slice = staging.slice(..);
+        let mapped = slice.get_mapped_range();
+        let mut encoded_input = Vec::new();
+        super::pipeline::write_packed_nv12_rows(
+            &mut encoded_input,
+            &mapped,
+            out_w,
+            out_h,
+            nv12_padded_bytes_per_row(out_w),
+        )
+        .expect("write mapped NV12 frame");
+        drop(mapped);
+        staging.unmap();
+        encoded_input
     });
 
     assert_eq!(nv12.len(), 18);

@@ -9,7 +9,7 @@
 mod ffmpeg;
 mod pipeline;
 
-use pipeline::{spawn_decode_task, spawn_encode_task, take_recycled_frame};
+use pipeline::{spawn_decode_task, spawn_mapped_nv12_encode_task, MappedNv12Frame};
 
 #[cfg(test)]
 mod tests;
@@ -19,8 +19,8 @@ use std::path::{Path, PathBuf};
 use moonsnap_domain::video_export::{ExportResult, ExportStage};
 use moonsnap_export::caption_timeline::remap_captions_to_timeline;
 use moonsnap_export::cursor_overlay::{
-    composite_cursor_overlay_frame, plan_cursor_overlay_pipeline, CursorFrameSample,
-    CursorOverlayContext, CursorOverlayFrameRequest,
+    plan_cursor_overlay_pipeline, CursorFrameSample, CursorOverlayContext,
+    CursorOverlayFrameRequest,
 };
 use moonsnap_export::export_job::{
     run_export_loop_with_context, ExportLoopDirective, ExportLoopExit,
@@ -37,14 +37,13 @@ use moonsnap_export::frame_overlays::{
     FrameTextOverlayRequest,
 };
 use moonsnap_export::frame_path_plan::{plan_frame_render, CropRectPlan};
-use moonsnap_export::frame_pipeline_state::{ExportLoopState, PendingCpuWork};
+use moonsnap_export::frame_pipeline_state::{ExportLoopState, PendingFrameWork};
 use moonsnap_export::frame_prepare::{prepare_base_screen_frame, PrepareFrameRequest};
 use moonsnap_export::job_control::{
     is_export_cancelled, request_cancel_export as request_job_cancel, FINALIZING_PROGRESS,
 };
 use moonsnap_export::job_finalize::{
-    drain_pipeline_if_needed, finalize_cancelled_export,
-    finalize_completed_export_with_decode_shutdown, EncoderFinalizeError,
+    finalize_cancelled_export, finalize_completed_export_with_decode_shutdown, EncoderFinalizeError,
 };
 use moonsnap_export::job_runner::{ExportJobRunner, ExportJobRunnerConfig, LoopControl};
 use moonsnap_export::timeline_plan::timeline_time_ms_for_output_frame;
@@ -70,7 +69,9 @@ use moonsnap_domain::video_project::{
     AnnotationSegment, CursorType, TextAnimation, TextSegment, TrimSegment, VideoProject, XY,
 };
 use moonsnap_render::nv12_converter::{CropRect, Nv12Converter};
-use moonsnap_render::rgba_to_nv12::{nv12_frame_size, RgbaToNv12Converter};
+use moonsnap_render::rgba_to_nv12::{
+    nv12_frame_size, nv12_padded_bytes_per_row, RgbaToNv12Converter,
+};
 use moonsnap_render::scene::SceneInterpolator;
 use moonsnap_render::types::{BackgroundStyle, PixelFormat, TextOverlayQuad};
 use moonsnap_render::webcam_overlay::is_webcam_visible_at;
@@ -228,8 +229,8 @@ fn build_segmented_video_decode_plan(
     })
 }
 
-/// Constant context for CPU frame compositing, shared across all export frames.
-struct CpuCompositeCtx<'a> {
+/// Constant cursor layout context shared across all export frames.
+struct CursorLayoutCtx<'a> {
     composition_w: u32,
     composition_h: u32,
     crop_enabled: bool,
@@ -247,9 +248,10 @@ struct CpuCompositeCtx<'a> {
 }
 
 struct ExportRenderLoopContext<'a> {
-    loop_state: ExportLoopState,
+    loop_state: ExportLoopState<Result<usize, String>>,
     compositor: &'a mut Compositor,
-    recycled_frame_rx: tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>,
+    recycled_staging_rx: tokio::sync::mpsc::UnboundedReceiver<usize>,
+    staging_in_encoder: [bool; 3],
 }
 
 fn build_annotation_overlay_segments(segments: &[AnnotationSegment]) -> Vec<TextSegment> {
@@ -326,80 +328,70 @@ fn log_export_timing_window(summary: FrameTimingAverages, fps: u32) {
     }
 }
 
-/// Apply CPU-based compositing (cursor + pre-rendered text overlays) to a pending frame.
-///
-/// Extracted from the render loop to enable double-buffered pipeline overlap:
-/// GPU renders frame N+1 while CPU processes frame N.
-fn apply_cpu_compositing(pending: &mut PendingCpuWork, ctx: &CpuCompositeCtx) {
-    let Some(cursor_interp) = ctx.cursor_interpolator else {
-        return;
-    };
-    let cursor = cursor_interp.get_cursor_at(pending.source_time_ms, pending.zoom_state.scale);
-    let overlay_ctx = CursorOverlayContext {
-        composition_w: ctx.composition_w,
-        composition_h: ctx.composition_h,
-        crop_enabled: ctx.crop_enabled,
-        crop_x: ctx.crop_x,
-        crop_y: ctx.crop_y,
-        crop_width: ctx.crop_width,
-        crop_height: ctx.crop_height,
-        original_width: ctx.original_width,
-        original_height: ctx.original_height,
-        video_bounds: ctx.video_content_bounds,
-        cursor_type: ctx.cursor_type,
-        cursor_scale: ctx.cursor_scale,
-        cursor_motion_blur: ctx.cursor_motion_blur,
-    };
-    let sample = CursorFrameSample {
-        x: cursor.x,
-        y: cursor.y,
-        velocity_x: cursor.velocity_x,
-        velocity_y: cursor.velocity_y,
-        opacity: cursor.opacity,
-        scale: cursor.scale,
-        cursor_id: cursor.cursor_id.as_deref(),
-        cursor_shape: cursor.cursor_shape,
-    };
-
-    composite_cursor_overlay_frame(
-        &mut pending.frame_data,
-        &overlay_ctx,
-        CursorOverlayFrameRequest {
-            camera_only_opacity: pending.camera_only_opacity,
-            zoom_state: pending.zoom_state,
-            sample,
-            fallback_shape: WindowsCursorShape::Arrow,
-        },
-        |shape, target_height| {
-            get_svg_cursor(shape, target_height).map(|svg_cursor| {
-                super::cursor::DecodedCursorImage {
-                    width: svg_cursor.width,
-                    height: svg_cursor.height,
-                    hotspot_x: svg_cursor.hotspot_x,
-                    hotspot_y: svg_cursor.hotspot_y,
-                    data: svg_cursor.data,
-                }
-            })
-        },
-        |cursor_id| cursor_interp.get_cursor_image(cursor_id),
-    );
+fn mark_recycled_staging_buffers(
+    recycled_staging_rx: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+    staging_in_encoder: &mut [bool; 3],
+) -> Result<(), String> {
+    while let Ok(buffer_index) = recycled_staging_rx.try_recv() {
+        let Some(in_encoder) = staging_in_encoder.get_mut(buffer_index) else {
+            return Err(format!(
+                "Encoder recycled invalid staging buffer index {buffer_index}"
+            ));
+        };
+        *in_encoder = false;
+    }
+    Ok(())
 }
 
-fn apply_cpu_compositing_for_format(
-    pending: &mut PendingCpuWork,
-    ctx: &CpuCompositeCtx,
-    input_format: RawVideoPixelFormat,
-) {
-    if pending.skip_cursor_composite {
-        return;
+async fn wait_for_staging_buffer(
+    buffer_index: usize,
+    recycled_staging_rx: &mut tokio::sync::mpsc::UnboundedReceiver<usize>,
+    staging_in_encoder: &mut [bool; 3],
+) -> Result<(), String> {
+    mark_recycled_staging_buffers(recycled_staging_rx, staging_in_encoder)?;
+    while staging_in_encoder
+        .get(buffer_index)
+        .copied()
+        .ok_or_else(|| format!("Invalid staging buffer index {buffer_index}"))?
+    {
+        let recycled_index = recycled_staging_rx.recv().await.ok_or_else(|| {
+            "NV12 encoder stopped before recycling its staging buffer".to_string()
+        })?;
+        let Some(in_encoder) = staging_in_encoder.get_mut(recycled_index) else {
+            return Err(format!(
+                "Encoder recycled invalid staging buffer index {recycled_index}"
+            ));
+        };
+        *in_encoder = false;
     }
-    if matches!(input_format, RawVideoPixelFormat::Rgba) {
-        apply_cpu_compositing(pending, ctx);
-    } else {
-        // NV12 is a job-wide encoder contract. Cursor planning keeps supported
-        // overlays on GPU; never interpret compact YUV bytes as RGBA here.
-        log::warn!("[EXPORT] Skipping unavailable CPU cursor retry for NV12 output");
+    Ok(())
+}
+
+async fn send_mapped_nv12_frame(
+    pending: PendingFrameWork<Result<usize, String>>,
+    staging_buffers: &[wgpu::Buffer; 3],
+    encode_tx: &tokio::sync::mpsc::Sender<MappedNv12Frame>,
+    staging_in_encoder: &mut [bool; 3],
+) -> Result<(), String> {
+    let buffer_index = pending.frame_data?;
+    let buffer = staging_buffers
+        .get(buffer_index)
+        .ok_or_else(|| format!("Invalid mapped staging buffer index {buffer_index}"))?
+        .clone();
+    staging_in_encoder[buffer_index] = true;
+
+    if let Err(error) = encode_tx
+        .send(MappedNv12Frame {
+            buffer,
+            buffer_index,
+        })
+        .await
+    {
+        staging_in_encoder[buffer_index] = false;
+        error.0.buffer.unmap();
+        return Err("Encode channel closed unexpectedly".to_string());
     }
+    Ok(())
 }
 
 pub async fn export_video_gpu(
@@ -781,8 +773,8 @@ async fn export_video_gpu_once(
         rgba_frame_size,
         (1.0 - expected_frame_size as f64 / rgba_frame_size.max(1) as f64) * 100.0,
     );
-    let (encode_tx, recycled_frame_rx, encode_handle) =
-        spawn_encode_task(stdin, expected_frame_size);
+    let (encode_tx, recycled_staging_rx, encode_handle) =
+        spawn_mapped_nv12_encode_task(stdin, out_w, out_h, nv12_padded_bytes_per_row(out_w));
 
     // Create zoom interpolator
     let zoom_interpolator = ZoomInterpolator::new(&project.zoom);
@@ -896,8 +888,8 @@ async fn export_video_gpu_once(
         rgba_to_nv12.create_staging_buffer(),
     ];
 
-    // Build constant context for CPU compositing (shared across all frames)
-    let cpu_ctx = CpuCompositeCtx {
+    // Build constant cursor layout context shared across all frames.
+    let cursor_ctx = CursorLayoutCtx {
         composition_w,
         composition_h,
         crop_enabled,
@@ -932,7 +924,8 @@ async fn export_video_gpu_once(
     let mut render_ctx = ExportRenderLoopContext {
         loop_state: ExportLoopState::new(3, 30),
         compositor: &mut compositor,
-        recycled_frame_rx,
+        recycled_staging_rx,
+        staging_in_encoder: [false; 3],
     };
     let app_ref = &app;
     let project_ref = &project;
@@ -948,7 +941,7 @@ async fn export_video_gpu_once(
     let timeline_captions_ref = &timeline_captions;
     let prerendered_text_store_ref = &prerendered_text_store;
     let prerendered_annotation_store_ref = &prerendered_annotation_store;
-    let cpu_ctx_ref = &cpu_ctx;
+    let cursor_ctx_ref = &cursor_ctx;
     let encode_tx_ref = &encode_tx;
     let text_segments_ref = &project.text.segments;
     let annotation_overlay_segments_ref = &annotation_overlay_segments;
@@ -988,9 +981,10 @@ async fn export_video_gpu_once(
         let timeline_captions = timeline_captions_ref;
         let prerendered_text_store = prerendered_text_store_ref;
         let prerendered_annotation_store = prerendered_annotation_store_ref;
-        let cpu_ctx = cpu_ctx_ref;
+        let cursor_ctx = cursor_ctx_ref;
         let encode_tx = encode_tx_ref;
-        let recycled_frame_rx = &mut ctx.recycled_frame_rx;
+        let recycled_staging_rx = &mut ctx.recycled_staging_rx;
+        let staging_in_encoder = &mut ctx.staging_in_encoder;
         loop_state
             .timing
             .add_decode_us(loop_state.t_decode_start.elapsed().as_micros() as u64);
@@ -1002,9 +996,13 @@ async fn export_video_gpu_once(
         // doesn't block on freshly-enqueued work.
         let t_readback_start = std::time::Instant::now();
         if loop_state
-            .promote_oldest_readback_to_pending_cpu(|staging_buf_idx| {
-                let frame = take_recycled_frame(recycled_frame_rx, expected_frame_size);
-                rgba_to_nv12.complete_readback_into(&staging_buffers[staging_buf_idx], frame)
+            .promote_oldest_readback_to_pending_frame(|staging_buf_idx| {
+                async move {
+                    rgba_to_nv12
+                        .map_readback(&staging_buffers[staging_buf_idx])
+                        .await
+                        .map(|()| staging_buf_idx)
+                }
             })
             .await
         {
@@ -1039,19 +1037,11 @@ async fn export_video_gpu_once(
 
         // Skip decoded frames that fall in deleted regions.
         if should_skip_frame {
-            if let Some(mut prev) = loop_state.pending_cpu.take() {
-                let t_cpu_start = std::time::Instant::now();
-                apply_cpu_compositing_for_format(&mut prev, cpu_ctx, encoder_input_format);
-                loop_state
-                    .timing
-                    .add_cpu_us(t_cpu_start.elapsed().as_micros() as u64);
-
+            if let Some(prev) = loop_state.pending_frame.take() {
                 let t_encode_start = std::time::Instant::now();
                 let sent_count = prev.output_frame_idx + 1;
-                if encode_tx.send(prev.frame_data).await.is_err() {
-                    log::error!("[EXPORT] Encode channel closed unexpectedly");
-                    return Ok(ExportLoopDirective::Stop);
-                }
+                send_mapped_nv12_frame(prev, staging_buffers, encode_tx, staging_in_encoder)
+                    .await?;
                 loop_state
                     .timing
                     .add_encode_us(t_encode_start.elapsed().as_micros() as u64);
@@ -1082,7 +1072,7 @@ async fn export_video_gpu_once(
             zoom_interpolator,
             scene_interpolator,
             |source_time_ms| {
-                cpu_ctx.cursor_interpolator.map(|interp| {
+                cursor_ctx.cursor_interpolator.map(|interp| {
                     let cursor = interp.get_cursor_at(source_time_ms, zoom_scale_for_cursor);
                     (cursor.x as f64, cursor.y as f64)
                 })
@@ -1269,21 +1259,21 @@ async fn export_video_gpu_once(
                 zoom_state.scale,
             );
         }
-        let cursor_overlay_plan = if let Some(cursor_interp) = cpu_ctx.cursor_interpolator {
+        let cursor_overlay_plan = if let Some(cursor_interp) = cursor_ctx.cursor_interpolator {
             let cursor_overlay_ctx = CursorOverlayContext {
-                composition_w: cpu_ctx.composition_w,
-                composition_h: cpu_ctx.composition_h,
-                crop_enabled: cpu_ctx.crop_enabled,
-                crop_x: cpu_ctx.crop_x,
-                crop_y: cpu_ctx.crop_y,
-                crop_width: cpu_ctx.crop_width,
-                crop_height: cpu_ctx.crop_height,
-                original_width: cpu_ctx.original_width,
-                original_height: cpu_ctx.original_height,
-                video_bounds: cpu_ctx.video_content_bounds,
-                cursor_type: cpu_ctx.cursor_type,
-                cursor_scale: cpu_ctx.cursor_scale,
-                cursor_motion_blur: cpu_ctx.cursor_motion_blur,
+                composition_w: cursor_ctx.composition_w,
+                composition_h: cursor_ctx.composition_h,
+                crop_enabled: cursor_ctx.crop_enabled,
+                crop_x: cursor_ctx.crop_x,
+                crop_y: cursor_ctx.crop_y,
+                crop_width: cursor_ctx.crop_width,
+                crop_height: cursor_ctx.crop_height,
+                original_width: cursor_ctx.original_width,
+                original_height: cursor_ctx.original_height,
+                video_bounds: cursor_ctx.video_content_bounds,
+                cursor_type: cursor_ctx.cursor_type,
+                cursor_scale: cursor_ctx.cursor_scale,
+                cursor_motion_blur: cursor_ctx.cursor_motion_blur,
             };
             let cursor = cursor_interp.get_cursor_at(source_time_ms, zoom_scale_for_cursor);
             plan_cursor_overlay_pipeline(
@@ -1349,6 +1339,15 @@ async fn export_video_gpu_once(
             compositor.render_cursor_overlay(output_texture, cursor_overlay);
         }
 
+        // A staging buffer remains mapped until the encoder has written it.
+        // Await reuse only when the three-frame ring actually catches up.
+        wait_for_staging_buffer(
+            loop_state.buf_idx,
+            recycled_staging_rx,
+            staging_in_encoder,
+        )
+        .await?;
+
         // Submit readback copy command (non-blocking — GPU will execute asynchronously)
         rgba_to_nv12.submit_readback(&staging_buffers[loop_state.buf_idx]);
 
@@ -1356,25 +1355,16 @@ async fn export_video_gpu_once(
             .timing
             .add_gpu_us(t_gpu_start.elapsed().as_micros() as u64);
 
-        // === CPU phase: process frame N-2 (pending_cpu) while GPU works on frame N ===
-        if let Some(mut prev) = loop_state.pending_cpu.take() {
-            let t_cpu_start = std::time::Instant::now();
-            apply_cpu_compositing_for_format(&mut prev, cpu_ctx, encoder_input_format);
-            loop_state
-                .timing
-                .add_cpu_us(t_cpu_start.elapsed().as_micros() as u64);
-
+        // Send frame N-2 to the encoder without copying its mapped bytes.
+        if let Some(prev) = loop_state.pending_frame.take() {
             let t_encode_start = std::time::Instant::now();
-            if encode_tx.send(prev.frame_data).await.is_err() {
-                log::error!("[EXPORT] Encode channel closed unexpectedly");
-                return Ok(ExportLoopDirective::Stop);
-            }
+            let sent_count = prev.output_frame_idx + 1;
+            send_mapped_nv12_frame(prev, staging_buffers, encode_tx, staging_in_encoder).await?;
             loop_state
                 .timing
                 .add_encode_us(t_encode_start.elapsed().as_micros() as u64);
 
             // Progress update (every 10 frames, based on frames sent to encoder)
-            let sent_count = prev.output_frame_idx + 1;
             job_runner.on_frame_sent(sent_count, |progress| {
                 emit_job_progress(
                     app,
@@ -1418,27 +1408,28 @@ async fn export_video_gpu_once(
         log::info!("[EXPORT] Export cancelled by user");
     }
 
-    // Drain pipeline: up to 3 frames may still be in-flight.
-    // pending_cpu: readback done, needs optional CPU fallback + encode
-    // pending_readback_old/new: need readback completion + optional fallback + encode
+    // Drain pipeline: up to 3 mapped frames may still be in-flight.
     let ExportRenderLoopContext {
         loop_state,
-        recycled_frame_rx,
+        staging_in_encoder,
         ..
     } = &mut render_ctx;
-    let _ = drain_pipeline_if_needed(
-        loop_state,
-        job_runner.should_drain_after_loop(is_export_cancelled(&job_id)),
-        |staging_buf_idx| {
-            let frame = take_recycled_frame(recycled_frame_rx, expected_frame_size);
-            rgba_to_nv12.complete_readback_into(&staging_buffers[staging_buf_idx], frame)
-        },
-        |mut cpu_work| async {
-            apply_cpu_compositing_for_format(&mut cpu_work, &cpu_ctx, encoder_input_format);
-            let _ = encode_tx.send(cpu_work.frame_data).await;
-        },
-    )
-    .await;
+    if job_runner.should_drain_after_loop(is_export_cancelled(&job_id)) {
+        let rgba_to_nv12_ref = &rgba_to_nv12;
+        let staging_buffers_ref = &staging_buffers;
+        let drain_work = loop_state
+            .collect_drain_frame_work(|staging_buf_idx| async move {
+                rgba_to_nv12_ref
+                    .map_readback(&staging_buffers_ref[staging_buf_idx])
+                    .await
+                    .map(|()| staging_buf_idx)
+            })
+            .await;
+        for pending in drain_work {
+            send_mapped_nv12_frame(pending, &staging_buffers, &encode_tx, staging_in_encoder)
+                .await?;
+        }
+    }
 
     let rendered_frames = loop_state.output_frame_count;
     let dropped_frames = total_output_frames.saturating_sub(rendered_frames);
