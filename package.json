@@ -39,7 +39,7 @@
     "concurrently": "9.2.4",
     "husky": "9.1.7",
     "lint-staged": "15.5.2",
-    "turbo": "2.9.18"
+    "turbo": "2.10.10"
   },
   "lint-staged": {
     "apps/desktop/**/*.{ts,tsx}": [
