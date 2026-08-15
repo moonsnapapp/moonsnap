@@ -466,7 +466,13 @@ pub fn native_export_compatibility(
         return Err("hardware encoding preference is disabled".to_string());
     }
 
-    Ok(())
+    // MediaTranscoder may retain every submitted Direct3D sample until EOS.
+    // A bounded reusable surface pool then deadlocks once it fills, while an
+    // unbounded pool can exhaust GPU memory on long exports. Keep the direct
+    // surface experiment off the production route until encoding uses an MFT
+    // with explicit bounded sample ownership. The caller keeps hardware
+    // preference enabled and routes GPU-converted NV12 through FFmpeg/NVENC.
+    Err("native Media Foundation surface export is disabled because sample ownership is not bounded".to_string())
 }
 
 #[cfg(test)]
@@ -484,6 +490,18 @@ mod tests {
         assert!(high_resolution > high_quality);
         assert!((2_000_000..=80_000_000).contains(&low));
         assert!((2_000_000..=80_000_000).contains(&high_resolution));
+    }
+
+    #[test]
+    fn native_surface_export_stays_off_the_production_route() {
+        let mut project = VideoProject::new("screen.mp4", 1920, 1080, 1_000, 30);
+        project.export.format = ExportFormat::Mp4;
+        project.export.prefer_hardware_encoding = Some(true);
+
+        let error = native_export_compatibility(&project, wgpu::Backend::Dx12)
+            .expect_err("unbounded native surface ownership must not be selected");
+
+        assert!(error.contains("sample ownership is not bounded"));
     }
 
     #[tokio::test(flavor = "current_thread")]
