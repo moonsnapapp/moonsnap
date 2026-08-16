@@ -1,0 +1,29 @@
+[package]
+name = "moonsnap-gpui"
+description = "Native GPUI desktop process for MoonSnap."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+gpui.workspace = true
+gpui-component-assets.workspace = true
+gpui-platform.workspace = true
+moonsnap-ui.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "moonsnap-gpui"
+path = "src/main.rs"
+
+[[bin]]
+name = "moonsnap-ui-gallery"
+path = "src/bin/gallery.rs"
+
+[[bin]]
+name = "moonsnap-capture-toolbar"
+path = "src/bin/capture_toolbar.rs"

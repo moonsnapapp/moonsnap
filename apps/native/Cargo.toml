@@ -1,0 +1,44 @@
+[workspace]
+members = ["crates/desktop", "crates/ui"]
+default-members = ["crates/desktop"]
+resolver = "2"
+
+[workspace.package]
+version = "0.5.33"
+edition = "2024"
+rust-version = "1.95"
+license = "FSL-1.1-Apache-2.0"
+
+[workspace.dependencies]
+gpui = { git = "https://github.com/zed-industries/zed" }
+gpui-platform = { package = "gpui_platform", git = "https://github.com/zed-industries/zed" }
+gpui-base = { git = "https://github.com/longbridge/gpui-component", rev = "d598c6c0a61c23650dd933d58d046c0708085531" }
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "d598c6c0a61c23650dd933d58d046c0708085531" }
+gpui-component-assets = { git = "https://github.com/longbridge/gpui-component", rev = "d598c6c0a61c23650dd933d58d046c0708085531" }
+moonsnap-ui = { path = "crates/ui" }
+
+[workspace.metadata.gpui-pins]
+# gpui-base inherits this same unqualified Zed source from its upstream
+# workspace. Cargo.lock is committed and updated with `--precise` so every
+# GPUI package resolves to this single compatible revision.
+zed-rev = "cc053a4a6fa2fd0e8793201ed9099466af1be0b1"
+gpui-base-rev = "d598c6c0a61c23650dd933d58d046c0708085531"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+
+[profile.dev]
+codegen-units = 16
+debug = "limited"
+
+[profile.dev.package]
+gpui = { opt-level = 3 }
+gpui_platform = { opt-level = 3 }
+gpui-base = { opt-level = 3 }
+gpui-component-assets = { opt-level = 3 }
+resvg = { opt-level = 3 }
+rustybuzz = { opt-level = 3 }
+taffy = { opt-level = 3 }
+ttf-parser = { opt-level = 3 }
