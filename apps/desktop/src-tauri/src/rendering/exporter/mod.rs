@@ -763,7 +763,11 @@ async fn export_video_gpu_once(
         screen_decoder = screen_decoder.with_pixel_format(PixelFormat::Nv12);
     }
     if let Some(plan) = &segmented_video_plan {
-        screen_decoder.start_with_inputs(plan.input_args.clone(), Some(&plan.filter))?;
+        screen_decoder.start_with_inputs(
+            plan.input_args.clone(),
+            Some(&plan.filter),
+            fps as f64,
+        )?;
     } else {
         let mut decode_filters = Vec::new();
         if normalize_odd_source_nv12 {
@@ -775,7 +779,11 @@ async fn export_video_gpu_once(
         if decode_filters.is_empty() {
             screen_decoder.start(screen_path)?;
         } else {
-            screen_decoder.start_with_video_filter(screen_path, &decode_filters.join(","))?;
+            screen_decoder.start_with_video_filter(
+                screen_path,
+                &decode_filters.join(","),
+                fps as f64,
+            )?;
         }
     }
 
@@ -786,7 +794,7 @@ async fn export_video_gpu_once(
         if uses_segmented_video_filter {
             if let Some(plan) = build_segmented_video_decode_plan(webcam_path, &video_segments, fps)
             {
-                decoder.start_with_inputs(plan.input_args, Some(&plan.filter))?;
+                decoder.start_with_inputs(plan.input_args, Some(&plan.filter), fps as f64)?;
             } else {
                 decoder.start(webcam_path)?;
             }

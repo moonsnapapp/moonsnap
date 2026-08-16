@@ -109,7 +109,7 @@ impl StreamDecoder {
             input_args.extend(["-ss".to_string(), format!("{:.3}", self.start_time_secs)]);
         }
         input_args.extend(["-i".to_string(), path.to_string_lossy().into_owned()]);
-        self.start_with_inputs(input_args, None)
+        self.start_with_inputs(input_args, None, self.fps)
     }
 
     /// Start the decoder with a single FFmpeg process and an `fps` resample filter.
@@ -117,18 +117,24 @@ impl StreamDecoder {
     /// Used to downsample the source to the export frame rate so the decode
     /// task reads frames at the same cadence the renderer expects.
     pub fn start_with_resample_fps(&mut self, path: &Path, target_fps: u32) -> Result<(), String> {
-        self.start_with_video_filter(path, &format!("fps={}", target_fps.max(1)))
+        let target_fps = target_fps.max(1);
+        self.start_with_video_filter(path, &format!("fps={target_fps}"), target_fps as f64)
     }
 
     /// Start with a simple filter chain applied to the primary video stream.
-    pub fn start_with_video_filter(&mut self, path: &Path, filter: &str) -> Result<(), String> {
+    pub fn start_with_video_filter(
+        &mut self,
+        path: &Path,
+        filter: &str,
+        output_fps: f64,
+    ) -> Result<(), String> {
         let mut input_args = Vec::new();
         if self.start_time_secs > 0.0 {
             input_args.extend(["-ss".to_string(), format!("{:.3}", self.start_time_secs)]);
         }
         input_args.extend(["-i".to_string(), path.to_string_lossy().into_owned()]);
         let filter = format!("[0:v]{filter}[vout]");
-        self.start_with_inputs(input_args, Some(&filter))
+        self.start_with_inputs(input_args, Some(&filter), output_fps)
     }
 
     /// Start the decoder from caller-provided FFmpeg input args and optional video filter graph.
@@ -136,6 +142,7 @@ impl StreamDecoder {
         &mut self,
         input_args: Vec<String>,
         video_filter: Option<&str>,
+        output_fps: f64,
     ) -> Result<(), String> {
         let ffmpeg_path = moonsnap_media::ffmpeg::find_ffmpeg().ok_or("FFmpeg not found")?;
 
@@ -170,17 +177,13 @@ impl StreamDecoder {
                 "[vout]".to_string(),
             ]);
         }
-        args.extend([
-            "-frames:v".to_string(),
-            self.frame_count.to_string(),
-            "-f".to_string(),
-            "rawvideo".to_string(),
-            "-pix_fmt".to_string(),
-            pix_fmt.to_string(),
-            "-s".to_string(),
-            format!("{}x{}", self.width, self.height),
-            "-".to_string(),
-        ]);
+        args.extend(rawvideo_output_args(
+            self.frame_count,
+            pix_fmt,
+            self.width,
+            self.height,
+            output_fps,
+        ));
 
         // Build FFmpeg command to output continuous raw frames.
         #[cfg(windows)]
@@ -289,6 +292,31 @@ impl StreamDecoder {
     }
 }
 
+fn rawvideo_output_args(
+    frame_count: u32,
+    pixel_format: &str,
+    width: u32,
+    height: u32,
+    output_fps: f64,
+) -> Vec<String> {
+    vec![
+        "-frames:v".to_string(),
+        frame_count.to_string(),
+        // Rawvideo has no container metadata from which FFmpeg can infer cadence.
+        // Without an explicit output rate FFmpeg defaults to 25 fps and drops
+        // frames from 30/60 fps filtered exports before they reach MoonSnap.
+        "-r".to_string(),
+        format!("{:.6}", output_fps.max(1.0)),
+        "-f".to_string(),
+        "rawvideo".to_string(),
+        "-pix_fmt".to_string(),
+        pixel_format.to_string(),
+        "-s".to_string(),
+        format!("{width}x{height}"),
+        "-".to_string(),
+    ]
+}
+
 impl Drop for StreamDecoder {
     fn drop(&mut self) {
         // Drop stdout to close the pipe
@@ -318,4 +346,18 @@ fn get_video_metadata(path: &Path) -> Result<VideoMetadata, String> {
         height: meta.height,
         fps: meta.fps as f64,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rawvideo_output_args;
+
+    #[test]
+    fn rawvideo_output_preserves_requested_export_cadence() {
+        let args = rawvideo_output_args(1_344, "nv12", 2_558, 1_398, 60.0);
+
+        assert!(args.windows(2).any(|pair| pair == ["-r", "60.000000"]));
+        assert!(args.windows(2).any(|pair| pair == ["-frames:v", "1344"]));
+        assert!(args.windows(2).any(|pair| pair == ["-s", "2558x1398"]));
+    }
 }
