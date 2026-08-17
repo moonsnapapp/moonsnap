@@ -127,4 +127,54 @@ describe('remapCaptionSegmentsToTimeline', () => {
       { text: 'gamma', start: 3.1, end: 3.4 },
     ]);
   });
+
+  it('rate-stretches caption and word timings with their trim segments', () => {
+    const captions = [createCaption({
+      start: 0.5,
+      end: 5.5,
+      text: 'alpha beta',
+      words: [
+        { text: 'alpha', start: 1, end: 2 },
+        { text: 'beta', start: 4, end: 5 },
+      ],
+    })];
+    const segments: TrimSegment[] = [
+      { id: 'trim-1', sourceStartMs: 0, sourceEndMs: 3000, speed: 2 },
+      { id: 'trim-2', sourceStartMs: 3000, sourceEndMs: 6000, speed: 3 },
+    ];
+
+    const remapped = remapCaptionSegmentsToTimeline(captions, segments);
+
+    expect(remapped).toHaveLength(1);
+    expect(remapped[0].start).toBeCloseTo(0.25, 4);
+    expect(remapped[0].end).toBeCloseTo(2.3333, 4);
+    expect(remapped[0].words).toEqual([
+      { text: 'alpha', start: 0.5, end: 1 },
+      { text: 'beta', start: 1.8333333333333333, end: 2.1666666666666665 },
+    ]);
+  });
+
+  it('maps edited caption timings back through rate-stretched segments', () => {
+    const timelineCaption = createCaption({
+      start: 0.5,
+      end: 2,
+      text: 'alpha beta',
+      words: [
+        { text: 'alpha', start: 0.5, end: 1 },
+        { text: 'beta', start: 1.75, end: 2 },
+      ],
+    });
+    const segments: TrimSegment[] = [
+      { id: 'trim-1', sourceStartMs: 0, sourceEndMs: 3000, speed: 2 },
+      { id: 'trim-2', sourceStartMs: 3000, sourceEndMs: 6000, speed: 3 },
+    ];
+
+    const sourceCaption = remapCaptionSegmentToSource(timelineCaption, segments);
+
+    expect(sourceCaption.start).toBeCloseTo(1, 4);
+    expect(sourceCaption.end).toBeCloseTo(4.5, 4);
+    expect(sourceCaption.words[0]).toEqual({ text: 'alpha', start: 1, end: 2 });
+    expect(sourceCaption.words[1].start).toBeCloseTo(3.75, 4);
+    expect(sourceCaption.words[1].end).toBeCloseTo(4.5, 4);
+  });
 });

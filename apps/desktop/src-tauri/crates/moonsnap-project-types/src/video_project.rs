@@ -129,7 +129,7 @@ fn default_trim_segment_speed() -> f32 {
     1.0
 }
 
-fn normalized_trim_segment_speed(speed: f32) -> f64 {
+pub fn normalized_trim_segment_speed(speed: f32) -> f64 {
     if speed.is_finite() {
         (speed as f64).clamp(1.0, 10.0)
     } else {

@@ -1,7 +1,7 @@
 //! Caption remapping helpers for edited timeline exports.
 
 use moonsnap_project_types::captions::{CaptionSegment, CaptionWord};
-use moonsnap_project_types::video_project::TimelineState;
+use moonsnap_project_types::video_project::{normalized_trim_segment_speed, TimelineState};
 
 const CAPTION_TIMELINE_EPSILON: f32 = 0.0005;
 
@@ -103,17 +103,23 @@ pub fn remap_captions_to_timeline(
         let mut remapped_start: Option<f32> = None;
         let mut remapped_end: Option<f32> = None;
         let mut remapped_words: Vec<CaptionWord> = Vec::new();
-        let mut timeline_offset = 0u64;
+        let mut timeline_offset_ms = 0.0f64;
 
         for seg in &timeline.segments {
+            let segment_speed = normalized_trim_segment_speed(seg.speed);
+
             if cap_end_ms > seg.source_start_ms && cap_start_ms < seg.source_end_ms {
                 let clipped_start_ms = cap_start_ms.max(seg.source_start_ms);
                 let clipped_end_ms = cap_end_ms.min(seg.source_end_ms);
 
-                let timeline_start =
-                    (timeline_offset + (clipped_start_ms - seg.source_start_ms)) as f32 / 1000.0;
-                let timeline_end =
-                    (timeline_offset + (clipped_end_ms - seg.source_start_ms)) as f32 / 1000.0;
+                let timeline_start = (timeline_offset_ms
+                    + (clipped_start_ms - seg.source_start_ms) as f64 / segment_speed)
+                    as f32
+                    / 1000.0;
+                let timeline_end = (timeline_offset_ms
+                    + (clipped_end_ms - seg.source_start_ms) as f64 / segment_speed)
+                    as f32
+                    / 1000.0;
 
                 if remapped_start.is_none() {
                     remapped_start = Some(timeline_start);
@@ -131,9 +137,13 @@ pub fn remap_captions_to_timeline(
                         if w_end > w_start {
                             Some(CaptionWord {
                                 text: word.text.clone(),
-                                start: (timeline_offset + (w_start - seg.source_start_ms)) as f32
+                                start: (timeline_offset_ms
+                                    + (w_start - seg.source_start_ms) as f64 / segment_speed)
+                                    as f32
                                     / 1000.0,
-                                end: (timeline_offset + (w_end - seg.source_start_ms)) as f32
+                                end: (timeline_offset_ms
+                                    + (w_end - seg.source_start_ms) as f64 / segment_speed)
+                                    as f32
                                     / 1000.0,
                             })
                         } else {
@@ -145,7 +155,7 @@ pub fn remap_captions_to_timeline(
                 }));
             }
 
-            timeline_offset += seg.source_end_ms - seg.source_start_ms;
+            timeline_offset_ms += (seg.source_end_ms - seg.source_start_ms) as f64 / segment_speed;
         }
 
         if let (Some(start), Some(end)) = (remapped_start, remapped_end) {
@@ -310,5 +320,57 @@ mod tests {
         assert!((out[0].words[0].end - 0.9).abs() < 0.0001);
         assert!((out[0].words[1].start - 1.1).abs() < 0.0001);
         assert!((out[0].words[1].end - 1.4).abs() < 0.0001);
+    }
+
+    #[test]
+    fn rate_stretches_captions_and_words_with_each_segment() {
+        let timeline = TimelineState {
+            duration_ms: 6_000,
+            in_point: 0,
+            out_point: 6_000,
+            speed: 1.0,
+            segments: vec![
+                TrimSegment {
+                    id: "s1".to_string(),
+                    source_start_ms: 0,
+                    source_end_ms: 3_000,
+                    speed: 2.0,
+                },
+                TrimSegment {
+                    id: "s2".to_string(),
+                    source_start_ms: 3_000,
+                    source_end_ms: 6_000,
+                    speed: 3.0,
+                },
+            ],
+        };
+        let input = vec![CaptionSegment {
+            id: "cap".to_string(),
+            start: 0.5,
+            end: 5.5,
+            text: "alpha beta".to_string(),
+            words: vec![
+                CaptionWord {
+                    text: "alpha".to_string(),
+                    start: 1.0,
+                    end: 2.0,
+                },
+                CaptionWord {
+                    text: "beta".to_string(),
+                    start: 4.0,
+                    end: 5.0,
+                },
+            ],
+        }];
+
+        let out = remap_captions_to_timeline(&input, &timeline);
+
+        assert_eq!(out.len(), 1);
+        assert!((out[0].start - 0.25).abs() < 0.0001);
+        assert!((out[0].end - 2.333_333).abs() < 0.0001);
+        assert!((out[0].words[0].start - 0.5).abs() < 0.0001);
+        assert!((out[0].words[0].end - 1.0).abs() < 0.0001);
+        assert!((out[0].words[1].start - 1.833_333).abs() < 0.0001);
+        assert!((out[0].words[1].end - 2.166_667).abs() < 0.0001);
     }
 }

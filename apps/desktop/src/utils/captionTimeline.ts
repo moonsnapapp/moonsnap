@@ -1,6 +1,16 @@
+import {
+  MAX_TRIM_SEGMENT_SPEED,
+  MIN_TRIM_SEGMENT_SPEED,
+} from '@/stores/videoEditor/trimSlice';
 import type { CaptionSegment, CaptionWord, TrimSegment } from '@/types';
 
 const CAPTION_TIMELINE_EPSILON = 0.0005;
+
+function getTrimSegmentSpeed(segment: TrimSegment): number {
+  return typeof segment.speed === 'number' && Number.isFinite(segment.speed)
+    ? Math.max(MIN_TRIM_SEGMENT_SPEED, Math.min(MAX_TRIM_SEGMENT_SPEED, segment.speed))
+    : MIN_TRIM_SEGMENT_SPEED;
+}
 
 function cloneWord(word: CaptionWord): CaptionWord {
   return { ...word };
@@ -50,8 +60,14 @@ function remapWordIntoSegment(
 
   return {
     text: word.text,
-    start: (timelineOffsetMs + (clippedStartMs - segment.sourceStartMs)) / 1000,
-    end: (timelineOffsetMs + (clippedEndMs - segment.sourceStartMs)) / 1000,
+    start: (
+      timelineOffsetMs
+      + (clippedStartMs - segment.sourceStartMs) / getTrimSegmentSpeed(segment)
+    ) / 1000,
+    end: (
+      timelineOffsetMs
+      + (clippedEndMs - segment.sourceStartMs) / getTrimSegmentSpeed(segment)
+    ) / 1000,
   };
 }
 
@@ -73,10 +89,11 @@ function timelineMsToSourceMs(
   let accumulatedTimeline = 0;
 
   for (const segment of segments) {
-    const segmentDuration = segment.sourceEndMs - segment.sourceStartMs;
+    const segmentSpeed = getTrimSegmentSpeed(segment);
+    const segmentDuration = getTrimSegmentDuration(segment);
 
     if (timelineMs < accumulatedTimeline + segmentDuration) {
-      return segment.sourceStartMs + (timelineMs - accumulatedTimeline);
+      return segment.sourceStartMs + (timelineMs - accumulatedTimeline) * segmentSpeed;
     }
 
     accumulatedTimeline += segmentDuration;
@@ -93,7 +110,7 @@ interface CaptionSegmentOverlap {
 }
 
 function getTrimSegmentDuration(segment: TrimSegment): number {
-  return segment.sourceEndMs - segment.sourceStartMs;
+  return (segment.sourceEndMs - segment.sourceStartMs) / getTrimSegmentSpeed(segment);
 }
 
 function getCaptionSegmentOverlap(
@@ -112,8 +129,14 @@ function getCaptionSegmentOverlap(
   return {
     segment,
     timelineOffsetMs,
-    start: (timelineOffsetMs + (overlapStartMs - segment.sourceStartMs)) / 1000,
-    end: (timelineOffsetMs + (overlapEndMs - segment.sourceStartMs)) / 1000,
+    start: (
+      timelineOffsetMs
+      + (overlapStartMs - segment.sourceStartMs) / getTrimSegmentSpeed(segment)
+    ) / 1000,
+    end: (
+      timelineOffsetMs
+      + (overlapEndMs - segment.sourceStartMs) / getTrimSegmentSpeed(segment)
+    ) / 1000,
   };
 }
 
