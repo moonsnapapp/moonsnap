@@ -2,6 +2,17 @@
 
 All notable changes to MoonSnap are documented in this file.
 
+## [0.5.34] - 2026-08-17
+
+### Changed
+- Screen recording and video export now use less CPU by reducing frame copies, keeping cursor effects and color conversion on the GPU, and avoiding a second video encode when mixing audio.
+- Export progress now reports throughput from frames actually encoded.
+
+### Fixed
+- Video exports now honor the configured output frame rate and keep captions synchronized across speed-adjusted timeline segments.
+- Hardware-accelerated exports now avoid an unstable native surface path while retaining the bounded GPU-assisted encoder route.
+- Backend logs now persist reliably for diagnostics.
+
 ## [0.5.33] - 2026-08-14
 
 ### Added
