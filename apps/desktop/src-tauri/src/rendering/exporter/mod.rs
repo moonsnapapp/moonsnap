@@ -165,8 +165,9 @@ fn build_segmented_video_decode_plan(
     path: &Path,
     segments: &[TrimSegment],
     fps: u32,
+    target_frames: u32,
 ) -> Option<SegmentedVideoDecodePlan> {
-    if segments.is_empty() {
+    if segments.is_empty() || target_frames == 0 {
         return None;
     }
 
@@ -210,22 +211,22 @@ fn build_segmented_video_decode_plan(
         return None;
     }
 
+    // Millisecond seeks and speed-adjusted timestamps can leave the filtered
+    // stream a few frames short at segment boundaries. Pad the final decoded
+    // frame, then cap the stream at the timeline planner's exact frame count.
     if labels.len() == 1 {
         let label = labels[0].trim_start_matches('[').trim_end_matches(']');
         parts.push(format!(
-            "[{}]tpad=stop_mode=clone:stop_duration={:.6},fps={},setpts=N/({}*TB)[vout]",
-            label,
-            1.0 / fps as f64,
-            fps,
-            fps
+            "[{}]fps={},tpad=stop_mode=clone:stop=-1,trim=end_frame={},setpts=N/({}*TB)[vout]",
+            label, fps, target_frames, fps
         ));
     } else {
         parts.push(format!(
-            "{}concat=n={}:v=1:a=0,tpad=stop_mode=clone:stop_duration={:.6},fps={},setpts=N/({}*TB)[vout]",
+            "{}concat=n={}:v=1:a=0,fps={},tpad=stop_mode=clone:stop=-1,trim=end_frame={},setpts=N/({}*TB)[vout]",
             labels.join(""),
             labels.len(),
-            1.0 / fps as f64,
             fps,
+            target_frames,
             fps
         ));
     }
@@ -621,7 +622,8 @@ async fn export_video_gpu_once(
     let has_segments = timeline_plan.has_segments;
     let screen_path = Path::new(&decode_plan.screen_video_path);
     let video_segments = export_video_segments(&project);
-    let segmented_video_plan = build_segmented_video_decode_plan(screen_path, &video_segments, fps);
+    let segmented_video_plan =
+        build_segmented_video_decode_plan(screen_path, &video_segments, fps, total_output_frames);
     let uses_segmented_video_filter = segmented_video_plan.is_some();
     if let Some(plan) = &segmented_video_plan {
         log::info!(
@@ -792,8 +794,12 @@ async fn export_video_gpu_once(
         let webcam_path = Path::new(path);
         let mut decoder = StreamDecoder::new(webcam_path, decode_start_ms, decode_end_ms)?;
         if uses_segmented_video_filter {
-            if let Some(plan) = build_segmented_video_decode_plan(webcam_path, &video_segments, fps)
-            {
+            if let Some(plan) = build_segmented_video_decode_plan(
+                webcam_path,
+                &video_segments,
+                fps,
+                total_output_frames,
+            ) {
                 decoder.start_with_inputs(plan.input_args, Some(&plan.filter), fps as f64)?;
             } else {
                 decoder.start(webcam_path)?;

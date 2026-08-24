@@ -50,9 +50,13 @@ fn builds_segmented_video_decode_plan_with_seek_inputs_speed_and_concat() {
         },
     ];
 
-    let plan =
-        super::build_segmented_video_decode_plan(std::path::Path::new("screen.mp4"), &segments, 30)
-            .expect("plan");
+    let plan = super::build_segmented_video_decode_plan(
+        std::path::Path::new("screen.mp4"),
+        &segments,
+        30,
+        120,
+    )
+    .expect("plan");
 
     assert_eq!(
         plan.input_args,
@@ -75,7 +79,7 @@ fn builds_segmented_video_decode_plan_with_seek_inputs_speed_and_concat() {
         .filter
         .contains("[0:v]setpts=(PTS-STARTPTS)/2.000000[v0]"));
     assert!(plan.filter.contains("[1:v]setpts=PTS-STARTPTS[v1]"));
-    assert!(plan.filter.contains("[v0][v1]concat=n=2:v=1:a=0,tpad=stop_mode=clone:stop_duration=0.033333,fps=30,setpts=N/(30*TB)[vout]"));
+    assert!(plan.filter.contains("[v0][v1]concat=n=2:v=1:a=0,fps=30,tpad=stop_mode=clone:stop=-1,trim=end_frame=120,setpts=N/(30*TB)[vout]"));
 }
 
 #[test]
@@ -91,12 +95,52 @@ fn legacy_global_speed_is_exported_through_the_segmented_video_path() {
     assert_eq!(segments[0].source_start_ms, 1_000);
     assert_eq!(segments[0].source_end_ms, 7_000);
     assert_eq!(segments[0].speed, 2.0);
-    let plan =
-        super::build_segmented_video_decode_plan(std::path::Path::new("screen.mp4"), &segments, 30)
-            .expect("legacy speed decode plan");
+    let plan = super::build_segmented_video_decode_plan(
+        std::path::Path::new("screen.mp4"),
+        &segments,
+        30,
+        90,
+    )
+    .expect("legacy speed decode plan");
     assert!(plan
         .filter
         .contains("[0:v]setpts=(PTS-STARTPTS)/2.000000[v0]"));
+}
+
+#[test]
+fn segmented_decode_pads_short_boundary_segments_to_the_exact_frame_plan() {
+    let segments = vec![
+        TrimSegment {
+            id: "short-boundary".to_string(),
+            source_start_ms: 113_200,
+            source_end_ms: 113_232,
+            speed: 1.0,
+        },
+        TrimSegment {
+            id: "fast".to_string(),
+            source_start_ms: 113_232,
+            source_end_ms: 124_192,
+            speed: 2.0,
+        },
+        TrimSegment {
+            id: "normal".to_string(),
+            source_start_ms: 239_768,
+            source_end_ms: 253_933,
+            speed: 1.0,
+        },
+    ];
+
+    let plan = super::build_segmented_video_decode_plan(
+        std::path::Path::new("screen.mp4"),
+        &segments,
+        30,
+        591,
+    )
+    .expect("segmented decode plan");
+
+    assert!(plan.filter.ends_with(
+        "concat=n=3:v=1:a=0,fps=30,tpad=stop_mode=clone:stop=-1,trim=end_frame=591,setpts=N/(30*TB)[vout]"
+    ));
 }
 
 #[test]
