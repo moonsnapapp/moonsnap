@@ -2,6 +2,12 @@
 
 All notable changes to MoonSnap are documented in this file.
 
+## [0.5.35] - 2026-08-28
+
+### Fixed
+- Video exports now render the exact planned frame count across speed-adjusted timeline segments.
+- Windows installations now include all required media runtime libraries, preventing startup failures caused by missing DLLs.
+
 ## [0.5.34] - 2026-08-17
 
 ### Changed

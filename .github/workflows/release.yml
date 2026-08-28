@@ -234,6 +234,35 @@ jobs:
           projectPath: apps/desktop
           args: ${{ matrix.args }}
 
+      - name: Verify bundled FFmpeg runtime
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $installer = Get-ChildItem "apps\desktop\src-tauri\target\release\bundle\nsis\*.exe" | Select-Object -First 1
+          if (-not $installer) {
+            throw "MoonSnap NSIS installer was not produced"
+          }
+
+          $extractDir = Join-Path $env:RUNNER_TEMP "moonsnap-installer-contents"
+          New-Item -ItemType Directory -Path $extractDir -Force | Out-Null
+          & 7z x $installer.FullName "-o$extractDir" -y | Out-Null
+          if ($LASTEXITCODE -ne 0) {
+            throw "Could not inspect the MoonSnap NSIS installer"
+          }
+
+          $expectedDlls = @(Get-ChildItem "apps\desktop\src-tauri\binaries\*.dll")
+          if (-not ($expectedDlls.Name -match '^avdevice-\d+\.dll$')) {
+            throw "Staged FFmpeg runtime does not contain an avdevice DLL"
+          }
+
+          $bundledDllNames = @(Get-ChildItem $extractDir -Recurse -Filter "*.dll" | ForEach-Object { $_.Name })
+          $missingDlls = @($expectedDlls | Where-Object { $_.Name -notin $bundledDllNames })
+          if ($missingDlls.Count -gt 0) {
+            throw "NSIS installer is missing staged FFmpeg DLLs: $($missingDlls.Name -join ', ')"
+          }
+
+          Write-Host "Verified $($expectedDlls.Count) bundled FFmpeg runtime DLLs"
+
   publish-release:
     permissions:
       contents: write

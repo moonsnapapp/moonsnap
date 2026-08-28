@@ -37,13 +37,18 @@ fn ensure_ffmpeg_binaries() -> Result<(), Box<dyn std::error::Error>> {
     let ffmpeg_dest = binaries_dir.join(format!("ffmpeg-{}", target_suffix));
     let ffprobe_dest = binaries_dir.join(format!("ffprobe-{}", target_suffix));
 
+    fs::create_dir_all(&binaries_dir)?;
+
+    // Native FFmpeg bindings load the shared runtime before the app starts, so
+    // the DLLs must be staged even when the sidecar executables already exist.
+    // FFMPEG_DIR is the source used by release CI and local shared builds.
+    copy_ffmpeg_dir_windows_dlls(&binaries_dir)?;
+
     // If binaries already exist, we're done
     if ffmpeg_dest.exists() && ffprobe_dest.exists() {
         println!("cargo:warning=FFmpeg binaries already present");
         return Ok(());
     }
-
-    fs::create_dir_all(&binaries_dir)?;
 
     // Try 1: Download via ffmpeg-sidecar
     println!("cargo:warning=Downloading FFmpeg via ffmpeg-sidecar...");
@@ -81,6 +86,25 @@ fn ensure_ffmpeg_binaries() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     Err("Could not find or download FFmpeg".into())
+}
+
+#[cfg(target_os = "windows")]
+fn copy_ffmpeg_dir_windows_dlls(binaries_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    let Ok(ffmpeg_dir) = std::env::var("FFMPEG_DIR") else {
+        return Ok(());
+    };
+
+    let ffmpeg_executable = PathBuf::from(ffmpeg_dir).join("bin").join("ffmpeg.exe");
+    if ffmpeg_executable.exists() {
+        copy_adjacent_windows_dlls(&ffmpeg_executable, binaries_dir)?;
+    }
+
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn copy_ffmpeg_dir_windows_dlls(_binaries_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    Ok(())
 }
 
 /// Get possible FFmpeg cache directories
