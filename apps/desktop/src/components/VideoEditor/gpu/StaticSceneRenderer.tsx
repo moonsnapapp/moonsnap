@@ -7,7 +7,7 @@ import {
   TextOverlayController, ZoomTransformController,
 } from './PreviewOverlayControllers';
 import { ZOOM_LAYER_STYLE, type SceneModeRendererProps } from './sceneTypes';
-import { getStaticFrameOpacity, useVideoCropObjectFitStyle } from './sceneGeometry';
+import { getStaticFrameOpacity, useVideoCropViewportStyle } from './sceneGeometry';
 
 function getStaticFrameLayerStyle(
   frameStyle: React.CSSProperties | undefined,
@@ -114,7 +114,7 @@ export const StaticSceneModeRenderer = memo(function StaticSceneModeRenderer({
   const frameRef = useRef<HTMLDivElement>(null);
   const borderOverlayRef = useRef<HTMLDivElement>(null);
   const videoFilterRef = useRef<HTMLDivElement>(null);
-  const videoCropStyle = useVideoCropObjectFitStyle(cropConfig, videoWidth, videoHeight);
+  const videoCropStyle = useVideoCropViewportStyle(cropConfig, videoWidth, videoHeight);
   const frameLayerStyle = getStaticFrameLayerStyle(frameStyle, frameOpacity);
 
   return (

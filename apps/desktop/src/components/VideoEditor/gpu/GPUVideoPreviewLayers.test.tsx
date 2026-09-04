@@ -14,7 +14,7 @@ import {
 } from './previewAudio';
 import {
   getLayerVisibilityStyle,
-  getVideoCropObjectFitStyle,
+  getVideoCropViewportStyle,
   hasDynamicSceneModeFeatures,
 } from './sceneGeometry';
 import {
@@ -63,7 +63,9 @@ vi.mock('../TextOverlay', () => ({
 }));
 
 vi.mock('./VideoComponents', () => ({
-  VideoNoZoom: () => <div data-testid="video-layer" />,
+  VideoNoZoom: ({ cropStyle }: { cropStyle?: React.CSSProperties }) => (
+    <div data-testid="video-layer" style={cropStyle} />
+  ),
   WebCodecsCanvasNoZoom: () => <div data-testid="canvas-layer" />,
 }));
 
@@ -77,15 +79,26 @@ describe('GPU preview layer contracts', () => {
     expect(hasDynamicSceneModeFeatures({ ...base, sceneSegments: [{}] } as SceneModeRendererProps)).toBe(true);
   });
 
-  it('preserves crop object-fit geometry', () => {
+  it('maps an off-center crop viewport onto the full source', () => {
     expect(
-      getVideoCropObjectFitStyle(
+      getVideoCropViewportStyle(
         { enabled: true, x: 320, y: 180, width: 1280, height: 720 },
         1920,
         1080,
       ),
-    ).toEqual({ objectFit: 'cover', objectPosition: '50% 50%' });
-    expect(getVideoCropObjectFitStyle(undefined, 1920, 1080)).toEqual({});
+    ).toEqual({
+      position: 'absolute',
+      width: '150%',
+      height: '150%',
+      left: '-25%',
+      top: '-25%',
+      minWidth: 0,
+      minHeight: 0,
+      maxWidth: 'none',
+      maxHeight: 'none',
+      objectFit: 'fill',
+    });
+    expect(getVideoCropViewportStyle(undefined, 1920, 1080)).toEqual({});
   });
 
   it('hides inactive layers without removing their stable layout', () => {
@@ -144,5 +157,32 @@ describe('GPU preview layer contracts', () => {
     expect(screen.getByTestId('video-layer')).toBeInTheDocument();
     expect(screen.getByTestId('annotation-layer')).toBeInTheDocument();
     expect(screen.getByTestId('text-layer')).toBeInTheDocument();
+  });
+
+  it('clips same-aspect crops instead of fitting the full source', () => {
+    render(
+      <StaticSceneModeRenderer
+        videoRef={createRef<HTMLVideoElement>()}
+        videoSrc="asset://screen.mp4"
+        defaultSceneMode="default"
+        containerWidth={640}
+        containerHeight={360}
+        frameRenderWidth={1280}
+        frameRenderHeight={720}
+        compositionRenderHeight={720}
+        videoWidth={1920}
+        videoHeight={1080}
+        cropConfig={{ enabled: true, x: 320, y: 180, width: 1280, height: 720 }}
+        onVideoClick={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByTestId('video-layer')).toHaveStyle({
+      position: 'absolute',
+      width: '150%',
+      height: '150%',
+      left: '-25%',
+      top: '-25%',
+    });
   });
 });

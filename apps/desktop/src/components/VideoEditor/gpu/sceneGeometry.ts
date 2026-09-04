@@ -8,32 +8,36 @@ import type { CropConfig, SceneMode } from '../../../types';
 import { hasEnabledCrop } from '../../../utils/videoContentDimensions';
 import type { SceneModeRendererProps } from './sceneTypes';
 
-export function useVideoCropObjectFitStyle(
+export function useVideoCropViewportStyle(
   cropConfig: CropConfig | undefined,
   videoWidth: number,
   videoHeight: number,
 ): CSSProperties {
   return useMemo(
-    () => getVideoCropObjectFitStyle(cropConfig, videoWidth, videoHeight),
+    () => getVideoCropViewportStyle(cropConfig, videoWidth, videoHeight),
     [cropConfig, videoHeight, videoWidth],
   );
 }
 
-export function getVideoCropObjectFitStyle(
+export function getVideoCropViewportStyle(
   cropConfig: CropConfig | undefined,
   videoWidth: number,
   videoHeight: number,
 ): CSSProperties {
   if (!cropConfig || !hasEnabledCrop(cropConfig)) return {};
 
-  const posX = getCropObjectPosition(cropConfig.x, cropConfig.width, videoWidth);
-  const posY = getCropObjectPosition(cropConfig.y, cropConfig.height, videoHeight);
-  return { objectFit: 'cover', objectPosition: `${posX}% ${posY}%` };
-}
-
-function getCropObjectPosition(cropOffset: number, cropSize: number, videoSize: number) {
-  const overflow = videoSize - cropSize;
-  return overflow > 0 ? (cropOffset / overflow) * 100 : 50;
+  return {
+    position: 'absolute',
+    width: `${(videoWidth / cropConfig.width) * 100}%`,
+    height: `${(videoHeight / cropConfig.height) * 100}%`,
+    left: `${(-cropConfig.x / cropConfig.width) * 100}%`,
+    top: `${(-cropConfig.y / cropConfig.height) * 100}%`,
+    minWidth: 0,
+    minHeight: 0,
+    maxWidth: 'none',
+    maxHeight: 'none',
+    objectFit: 'fill',
+  };
 }
 
 export function getStaticFrameOpacity(defaultSceneMode: SceneMode): number {

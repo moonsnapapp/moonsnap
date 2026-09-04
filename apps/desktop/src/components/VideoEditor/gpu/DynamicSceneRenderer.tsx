@@ -29,7 +29,7 @@ import {
   getFullscreenWebcamStyle,
   getLayerVisibilityStyle,
   hasDynamicSceneModeFeatures,
-  useVideoCropObjectFitStyle,
+  useVideoCropViewportStyle,
 } from './sceneGeometry';
 import { ZOOM_LAYER_STYLE, type SceneModeRendererProps } from './sceneTypes';
 
@@ -540,7 +540,7 @@ const DynamicSceneModeRenderer = memo(function DynamicSceneModeRenderer({
     frameOpacity,
   });
 
-  const videoCropStyle = useVideoCropObjectFitStyle(cropConfig, videoWidth, videoHeight);
+  const videoCropStyle = useVideoCropViewportStyle(cropConfig, videoWidth, videoHeight);
 
   return (
     <>
